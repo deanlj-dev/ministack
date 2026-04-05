@@ -10,21 +10,22 @@ Supports: CreateWebACL, GetWebACL, UpdateWebACL, DeleteWebACL, ListWebACLs,
 """
 
 import json
-import os
 import logging
+import os
 
+from ministack.core.account_context import get_account_id
 from ministack.core.responses import error_response_json, json_response, new_uuid, now_iso
+from ministack.core.scoped_state import ScopedStateStore
 
 logger = logging.getLogger("wafv2")
 
-ACCOUNT_ID = "000000000000"
 REGION = os.environ.get("MINISTACK_REGION", "us-east-1")
 
-_web_acls: dict = {}       # id -> webacl
-_ip_sets: dict = {}        # id -> ipset
-_rule_groups: dict = {}    # id -> rulegroup
-_associations: dict = {}   # resource_arn -> webacl_arn
-_waf_tags: dict = {}       # resource_arn -> [tags]
+_web_acls = ScopedStateStore()       # id -> webacl
+_ip_sets = ScopedStateStore()        # id -> ipset
+_rule_groups = ScopedStateStore()    # id -> rulegroup
+_associations = ScopedStateStore()   # resource_arn -> webacl_arn
+_waf_tags = ScopedStateStore()       # resource_arn -> [tags]
 
 
 def _waf_err(code, message):
@@ -32,15 +33,15 @@ def _waf_err(code, message):
 
 
 def _acl_arn(name, uid):
-    return f"arn:aws:wafv2:{REGION}:{ACCOUNT_ID}:regional/webacl/{name}/{uid}"
+    return f"arn:aws:wafv2:{REGION}:{get_account_id()}:regional/webacl/{name}/{uid}"
 
 
 def _ipset_arn(name, uid):
-    return f"arn:aws:wafv2:{REGION}:{ACCOUNT_ID}:regional/ipset/{name}/{uid}"
+    return f"arn:aws:wafv2:{REGION}:{get_account_id()}:regional/ipset/{name}/{uid}"
 
 
 def _rg_arn(name, uid):
-    return f"arn:aws:wafv2:{REGION}:{ACCOUNT_ID}:regional/rulegroup/{name}/{uid}"
+    return f"arn:aws:wafv2:{REGION}:{get_account_id()}:regional/rulegroup/{name}/{uid}"
 
 
 async def handle_request(method, path, headers, body, query_params):
@@ -359,8 +360,8 @@ def _describe_managed_rule_group(data):
 
 
 def reset():
-    _web_acls.clear()
-    _ip_sets.clear()
-    _rule_groups.clear()
-    _associations.clear()
-    _waf_tags.clear()
+    _web_acls.clear_all()
+    _ip_sets.clear_all()
+    _rule_groups.clear_all()
+    _associations.clear_all()
+    _waf_tags.clear_all()

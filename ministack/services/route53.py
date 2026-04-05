@@ -26,7 +26,9 @@ import threading
 from datetime import datetime, timezone
 from xml.etree.ElementTree import Element, SubElement, fromstring, tostring
 
+from ministack.core.account_context import get_account_id
 from ministack.core.responses import new_uuid
+from ministack.core.scoped_state import ScopedStateStore
 
 logger = logging.getLogger("route53")
 
@@ -35,26 +37,25 @@ API_VERSION = "2013-04-01"
 
 # ─── in-memory state ──────────────────────────────────────────────────────────
 
-_zones: dict = {}           # zone_id -> zone dict
-_records: dict = {}         # zone_id -> list of record-set dicts
-_changes: dict = {}         # change_id -> change dict
-_health_checks: dict = {}   # hc_id -> health check dict
-_tags: dict = {}            # (resource_type, resource_id) -> {key: value}
-_caller_refs: dict = {}     # caller_reference -> zone_id (idempotency)
-_hc_caller_refs: dict = {}  # caller_reference -> hc_id
+_zones = ScopedStateStore()           # zone_id -> zone dict
+_records = ScopedStateStore()         # zone_id -> list of record-set dicts
+_changes = ScopedStateStore()         # change_id -> change dict
+_health_checks = ScopedStateStore()   # hc_id -> health check dict
+_tags = ScopedStateStore()            # (resource_type, resource_id) -> {key: value}
+_caller_refs = ScopedStateStore()     # caller_reference -> zone_id (idempotency)
+_hc_caller_refs = ScopedStateStore()  # caller_reference -> hc_id
 _lock = threading.Lock()
 
 
 def reset():
-    global _zones, _records, _changes, _health_checks, _tags, _caller_refs, _hc_caller_refs
     with _lock:
-        _zones = {}
-        _records = {}
-        _changes = {}
-        _health_checks = {}
-        _tags = {}
-        _caller_refs = {}
-        _hc_caller_refs = {}
+        _zones.clear_all()
+        _records.clear_all()
+        _changes.clear_all()
+        _health_checks.clear_all()
+        _tags.clear_all()
+        _caller_refs.clear_all()
+        _hc_caller_refs.clear_all()
 
 
 # ─── ID generators ────────────────────────────────────────────────────────────

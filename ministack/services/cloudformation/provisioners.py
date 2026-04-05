@@ -3,31 +3,29 @@ CloudFormation provisioners — resource create/delete handlers for each AWS res
 """
 
 import io
-import os
 import json
 import logging
+import os
 import random
 import string
 import time
 import zipfile
 from collections import defaultdict
 
-from ministack.core.responses import new_uuid, now_iso
-
-import ministack.services.s3 as _s3
-import ministack.services.sqs as _sqs
-import ministack.services.sns as _sns
-import ministack.services.dynamodb as _dynamodb
-import ministack.services.lambda_svc as _lambda_svc
-import ministack.services.ssm as _ssm
 import ministack.services.cloudwatch_logs as _cw_logs
+import ministack.services.dynamodb as _dynamodb
 import ministack.services.eventbridge as _eb
 import ministack.services.iam_sts as _iam_sts
-
+import ministack.services.lambda_svc as _lambda_svc
+import ministack.services.s3 as _s3
+import ministack.services.sns as _sns
+import ministack.services.sqs as _sqs
+import ministack.services.ssm as _ssm
+from ministack.core.account_context import get_account_id
+from ministack.core.responses import new_uuid, now_iso
 
 logger = logging.getLogger("cloudformation")
 
-ACCOUNT_ID = "000000000000"
 REGION = os.environ.get("MINISTACK_REGION", "us-east-1")
 
 
@@ -116,8 +114,8 @@ def _s3_delete(physical_id, props):
 def _sqs_create(logical_id, props, stack_name):
     name = props.get("QueueName") or _physical_name(stack_name, logical_id, max_len=80)
     is_fifo = name.endswith(".fifo")
-    url = f"http://{_sqs.DEFAULT_HOST}:{_sqs.DEFAULT_PORT}/{ACCOUNT_ID}/{name}"
-    arn = f"arn:aws:sqs:{REGION}:{ACCOUNT_ID}:{name}"
+    url = f"http://{_sqs.DEFAULT_HOST}:{_sqs.DEFAULT_PORT}/{get_account_id()}/{name}"
+    arn = f"arn:aws:sqs:{REGION}:{get_account_id()}:{name}"
     now_ts = str(int(time.time()))
 
     attributes = {
@@ -160,7 +158,7 @@ def _sqs_delete(physical_id, props):
 
 def _sns_create(logical_id, props, stack_name):
     name = props.get("TopicName") or _physical_name(stack_name, logical_id, max_len=256)
-    arn = f"arn:aws:sns:{REGION}:{ACCOUNT_ID}:{name}"
+    arn = f"arn:aws:sns:{REGION}:{get_account_id()}:{name}"
     default_policy = json.dumps({
         "Version": "2008-10-17",
         "Id": "__default_policy_ID",
@@ -178,7 +176,7 @@ def _sns_create(logical_id, props, stack_name):
         "attributes": {
             "TopicArn": arn,
             "DisplayName": props.get("DisplayName", name),
-            "Owner": ACCOUNT_ID,
+            "Owner": get_account_id(),
             "Policy": default_policy,
             "SubscriptionsConfirmed": "0",
             "SubscriptionsPending": "0",
@@ -210,7 +208,7 @@ def _sns_create(logical_id, props, stack_name):
             "protocol": protocol,
             "endpoint": endpoint,
             "confirmed": protocol not in ("http", "https"),
-            "owner": ACCOUNT_ID,
+            "owner": get_account_id(),
             "attributes": {},
         }
         _sns._topics[arn]["subscriptions"].append(sub)
@@ -244,7 +242,7 @@ def _sns_sub_create(logical_id, props, stack_name):
         "protocol": protocol,
         "endpoint": endpoint,
         "confirmed": protocol not in ("http", "https"),
-        "owner": ACCOUNT_ID,
+        "owner": get_account_id(),
         "attributes": {},
     }
     topic["subscriptions"].append(sub)
@@ -266,7 +264,7 @@ def _sns_sub_delete(physical_id, props):
 
 def _ddb_create(logical_id, props, stack_name):
     name = props.get("TableName") or _physical_name(stack_name, logical_id, max_len=255)
-    arn = f"arn:aws:dynamodb:{REGION}:{ACCOUNT_ID}:table/{name}"
+    arn = f"arn:aws:dynamodb:{REGION}:{get_account_id()}:table/{name}"
 
     key_schema = props.get("KeySchema", [])
     pk_name = None
@@ -341,10 +339,10 @@ def _zip_inline(source: str | None, handler: str) -> bytes | None:
 
 def _lambda_create(logical_id, props, stack_name):
     name = props.get("FunctionName") or _physical_name(stack_name, logical_id, max_len=64)
-    arn = f"arn:aws:lambda:{REGION}:{ACCOUNT_ID}:function:{name}"
+    arn = f"arn:aws:lambda:{REGION}:{get_account_id()}:function:{name}"
     runtime = props.get("Runtime", "python3.9")
     handler = props.get("Handler", "index.handler")
-    role = props.get("Role", f"arn:aws:iam::{ACCOUNT_ID}:role/dummy-role")
+    role = props.get("Role", f"arn:aws:iam::{get_account_id()}:role/dummy-role")
     timeout = int(props.get("Timeout", 3))
     memory = int(props.get("MemorySize", 128))
     env_vars = props.get("Environment", {}).get("Variables", {})
@@ -398,7 +396,7 @@ def _lambda_delete(physical_id, props):
 
 def _iam_role_create(logical_id, props, stack_name):
     name = props.get("RoleName") or _physical_name(stack_name, logical_id, max_len=64)
-    arn = f"arn:aws:iam::{ACCOUNT_ID}:role/{name}"
+    arn = f"arn:aws:iam::{get_account_id()}:role/{name}"
     role_id = "AROA" + new_uuid().replace("-", "")[:17].upper()
     assume_doc = props.get("AssumeRolePolicyDocument", {})
     if isinstance(assume_doc, dict):
@@ -453,7 +451,7 @@ def _iam_role_delete(physical_id, props):
 def _iam_policy_create(logical_id, props, stack_name):
     name = props.get("PolicyName") or _physical_name(stack_name, logical_id, max_len=128)
     path = props.get("Path", "/")
-    arn = f"arn:aws:iam::{ACCOUNT_ID}:policy{path}{name}"
+    arn = f"arn:aws:iam::{get_account_id()}:policy{path}{name}"
     pol_doc = props.get("PolicyDocument", {})
     if isinstance(pol_doc, dict):
         pol_doc = json.dumps(pol_doc)
@@ -502,7 +500,7 @@ def _iam_policy_delete(physical_id, props):
 def _iam_ip_create(logical_id, props, stack_name):
     name = props.get("InstanceProfileName") or _physical_name(stack_name, logical_id, max_len=128)
     path = props.get("Path", "/")
-    arn = f"arn:aws:iam::{ACCOUNT_ID}:instance-profile{path}{name}"
+    arn = f"arn:aws:iam::{get_account_id()}:instance-profile{path}{name}"
     ip_id = new_uuid().replace("-", "")[:21].upper()
 
     roles = []
@@ -540,7 +538,7 @@ def _ssm_create(logical_id, props, stack_name):
     value = props.get("Value", "")
     description = props.get("Description", "")
     # ARN: no extra slash if name starts with /
-    param_arn = f"arn:aws:ssm:{REGION}:{ACCOUNT_ID}:parameter{name}"
+    param_arn = f"arn:aws:ssm:{REGION}:{get_account_id()}:parameter{name}"
 
     now = now_iso()
     _ssm._parameters[name] = {
@@ -567,7 +565,7 @@ def _ssm_delete(physical_id, props):
 
 def _cwlogs_create(logical_id, props, stack_name):
     name = props.get("LogGroupName") or f"/aws/cloudformation/{stack_name}/{logical_id}"
-    arn = f"arn:aws:logs:{REGION}:{ACCOUNT_ID}:log-group:{name}:*"
+    arn = f"arn:aws:logs:{REGION}:{get_account_id()}:log-group:{name}:*"
     retention = props.get("RetentionInDays")
 
     _cw_logs._log_groups[name] = {
@@ -591,7 +589,7 @@ def _eb_rule_create(logical_id, props, stack_name):
     name = props.get("Name") or _physical_name(stack_name, logical_id, max_len=64)
     bus = props.get("EventBusName", "default")
     key = f"{name}|{bus}"
-    arn = f"arn:aws:events:{REGION}:{ACCOUNT_ID}:rule/{bus}/{name}"
+    arn = f"arn:aws:events:{REGION}:{get_account_id()}:rule/{bus}/{name}"
 
     _eb._rules[key] = {
         "Name": name,

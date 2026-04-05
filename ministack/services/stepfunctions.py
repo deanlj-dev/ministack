@@ -19,10 +19,10 @@ SUCCEEDED / FAILED / TIMED_OUT / ABORTED.
 """
 
 import asyncio
-import os
 import copy
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -30,16 +30,17 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import wait as futures_wait
 from datetime import datetime, timezone
 
+from ministack.core.account_context import get_account_id
 from ministack.core.responses import (
     error_response_json,
     json_response,
     new_uuid,
     now_iso,
 )
+from ministack.core.scoped_state import ScopedStateStore
 
 logger = logging.getLogger("states")
 
-ACCOUNT_ID = "000000000000"
 REGION = os.environ.get("MINISTACK_REGION", "us-east-1")
 
 # SFN mock config — compatible with LocalStack's SFN_MOCK_CONFIG / LOCALSTACK_SFN_MOCK_CONFIG
@@ -90,12 +91,12 @@ def _get_mock_response(sm_name: str, test_case: str, state_name: str, attempt: i
                 continue
     return None
 
-_state_machines: dict = {}
-_executions: dict = {}
-_task_tokens: dict = {}
-_tags: dict = {}
-_activities: dict = {}
-_activity_tasks: dict = {}
+_state_machines = ScopedStateStore()
+_executions = ScopedStateStore()
+_task_tokens = ScopedStateStore()
+_tags = ScopedStateStore()
+_activities = ScopedStateStore()
+_activity_tasks = ScopedStateStore()
 
 
 # ---------------------------------------------------------------------------
@@ -155,7 +156,7 @@ def _create_state_machine(data):
     if not name:
         return error_response_json("ValidationException", "name is required", 400)
 
-    arn = f"arn:aws:states:{REGION}:{ACCOUNT_ID}:stateMachine:{name}"
+    arn = f"arn:aws:states:{REGION}:{get_account_id()}:stateMachine:{name}"
     if arn in _state_machines:
         return error_response_json(
             "StateMachineAlreadyExists",
@@ -167,7 +168,7 @@ def _create_state_machine(data):
         "name": name,
         "definition": data.get("definition", "{}"),
         "roleArn": data.get("roleArn",
-                            f"arn:aws:iam::{ACCOUNT_ID}:role/StepFunctionsRole"),
+                            f"arn:aws:iam::{get_account_id()}:role/StepFunctionsRole"),
         "type": data.get("type", "STANDARD"),
         "creationDate": ts,
         "status": "ACTIVE",
@@ -252,7 +253,7 @@ def _start_execution(data):
 
     sm = _state_machines[sm_arn]
     name = data.get("name") or new_uuid()
-    exec_arn = (f"arn:aws:states:{REGION}:{ACCOUNT_ID}"
+    exec_arn = (f"arn:aws:states:{REGION}:{get_account_id()}"
                 f":execution:{sm['name']}:{name}")
 
     start_date = now_iso()
@@ -378,7 +379,7 @@ def _start_sync_execution(data):
 
     sm = _state_machines[sm_arn]
     name = data.get("name") or new_uuid()
-    exec_arn = (f"arn:aws:states:{REGION}:{ACCOUNT_ID}"
+    exec_arn = (f"arn:aws:states:{REGION}:{get_account_id()}"
                 f":execution:{sm['name']}:{name}")
 
     start_date = now_iso()
@@ -494,7 +495,7 @@ def _create_activity(data):
     if not name:
         return error_response_json("ValidationException", "name is required", 400)
 
-    arn = f"arn:aws:states:{REGION}:{ACCOUNT_ID}:activity:{name}"
+    arn = f"arn:aws:states:{REGION}:{get_account_id()}:activity:{name}"
     if arn in _activities:
         return error_response_json(
             "ActivityAlreadyExists", f"Activity already exists: {arn}", 400)
@@ -663,7 +664,7 @@ def _test_state(data):
             ctx = {}
     else:
         ctx = {}
-    ctx.setdefault("Execution", {"Id": f"arn:aws:states:{REGION}:{ACCOUNT_ID}:execution:test:{new_uuid()}", "Name": "test", "StartTime": now_iso()})
+    ctx.setdefault("Execution", {"Id": f"arn:aws:states:{REGION}:{get_account_id()}:execution:test:{new_uuid()}", "Name": "test", "StartTime": now_iso()})
     ctx.setdefault("StateMachine", {"Id": "test", "Name": "test"})
     ctx["State"] = {"Name": state_name, "EnteredTime": now_iso()}
 
@@ -1791,9 +1792,9 @@ _SERVICE_DISPATCH = {
 
 
 def reset():
-    _state_machines.clear()
-    _executions.clear()
-    _task_tokens.clear()
-    _tags.clear()
-    _activities.clear()
-    _activity_tasks.clear()
+    _state_machines.clear_all()
+    _executions.clear_all()
+    _task_tokens.clear_all()
+    _tags.clear_all()
+    _activities.clear_all()
+    _activity_tasks.clear_all()

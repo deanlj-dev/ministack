@@ -37,6 +37,9 @@ _S3_VHOST_RE = re.compile(
 )
 _S3_VHOST_EXCLUDE_RE = re.compile(r"\.(execute-api|alb|emr|efs|elasticache|s3-control)\.")
 
+from ministack.core.account_context import account_context, resolve_account_id
+from ministack.core.account_registry import AccountRegistry
+from ministack.core.iam_evaluator import AccessDeniedError, evaluate_request, is_enforcement_enabled
 from ministack.core.persistence import PERSIST_STATE, load_state, save_all
 from ministack.core.router import detect_service, extract_account_id, extract_region
 from ministack.services import (
@@ -59,6 +62,7 @@ from ministack.services import (
     eventbridge,
     firehose,
     glue,
+    iam_sts,
     kinesis,
     kms,
     lambda_svc,
@@ -74,8 +78,7 @@ from ministack.services import (
     stepfunctions,
     waf,
 )
-from ministack.services import iam_sts
-from ministack.services.iam_sts import handle_iam_request, handle_sts_request
+from ministack.services.iam_sts import handle_iam_request, handle_sts_request, set_session_store
 
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
 logging.basicConfig(
@@ -84,6 +87,13 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 logger = logging.getLogger("ministack")
+
+# Global account registry and session store (token → account_id mapping for STS)
+account_registry = AccountRegistry()
+_session_store: dict[str, str] = {}
+
+# Share the session store with iam_sts so AssumeRole can write token→account mappings
+set_session_store(_session_store)
 
 SERVICE_HANDLERS = {
     "s3": s3.handle_request,
@@ -232,6 +242,19 @@ async def app(scope, receive, send):
 
     request_id = str(uuid.uuid4())
 
+    # Resolve account ID from request headers and set context for this request
+    acct_id = resolve_account_id(headers, _session_store)
+    account_registry.get_or_create(acct_id)
+    token = account_context.set(acct_id)
+    try:
+        await _dispatch_request(method, path, headers, body, query_params, request_id, send, scope)
+    finally:
+        account_context.reset(token)
+
+
+async def _dispatch_request(method, path, headers, body, query_params, request_id, send, scope):
+    """Inner dispatch logic, called with account_context already set."""
+
     # Lambda layer content download: /_ministack/lambda-layers/{name}/{ver}/content
     if path.startswith("/_ministack/lambda-layers/") and method == "GET":
         lp = path.split("/")  # ['', '_ministack', 'lambda-layers', name, ver, 'content']
@@ -245,6 +268,24 @@ async def app(scope, receive, send):
         _reset_all_state()
         await _send_response(send, 200, {"Content-Type": "application/json"},
                              json.dumps({"reset": "ok"}).encode())
+        return
+
+    if path == "/_ministack/accounts" and method == "POST":
+        try:
+            payload = json.loads(body) if body else {}
+            acct_id_param = payload.get("AccountId", "")
+            details = account_registry.register(acct_id_param)
+            await _send_response(send, 200, {"Content-Type": "application/json"},
+                                 json.dumps(details).encode())
+        except ValueError as e:
+            await _send_response(send, 400, {"Content-Type": "application/json"},
+                                 json.dumps({"__type": "InvalidParameterValue", "message": str(e)}).encode())
+        return
+
+    if path == "/_ministack/accounts" and method == "GET":
+        accounts = account_registry.list_accounts()
+        await _send_response(send, 200, {"Content-Type": "application/json"},
+                             json.dumps({"Accounts": accounts}).encode())
         return
 
     if path == "/_ministack/config" and method == "POST":
@@ -480,6 +521,10 @@ async def app(scope, receive, send):
 
     try:
         status, resp_headers, resp_body = await handler(method, path, headers, body, query_params)
+    except AccessDeniedError as e:
+        await _send_response(send, 403, {"Content-Type": "application/json"},
+            json.dumps({"__type": "AccessDeniedException", "message": str(e)}).encode())
+        return
     except Exception as e:
         logger.exception(f"Error handling {service} request: {e}")
         await _send_response(send, 500, {"Content-Type": "application/json"},
@@ -552,15 +597,33 @@ async def _handle_lifespan(scope, receive, send):
 
 
 def _load_persisted_state():
-    """Load persisted state for services that support it."""
-    data = load_state("apigateway")
-    if data:
-        apigateway.load_persisted_state(data)
-        logger.info("Loaded persisted state for apigateway")
-    data_v1 = load_state("apigateway_v1")
-    if data_v1:
-        apigateway_v1.load_persisted_state(data_v1)
-        logger.info("Loaded persisted state for apigateway_v1")
+    """Load persisted state for services that support it.
+
+    State files contain per-account data produced by ScopedStateStore.get_all_state().
+    Each service's restore_state() calls restore_all_state() on its stores.
+    """
+    _restore_targets = {
+        "apigateway": apigateway.load_persisted_state,
+        "apigateway_v1": apigateway_v1.load_persisted_state,
+        "sqs": sqs.restore_state,
+        "sns": sns.restore_state,
+        "ssm": ssm.restore_state,
+        "secretsmanager": secretsmanager.restore_state,
+        "iam": iam_sts.restore_state,
+        "dynamodb": dynamodb.restore_state,
+        "kms": kms.restore_state,
+        "eventbridge": eventbridge.restore_state,
+        "cloudwatch_logs": cloudwatch_logs.restore_state,
+        "kinesis": kinesis.restore_state,
+    }
+    for name, restore_fn in _restore_targets.items():
+        data = load_state(name)
+        if data:
+            try:
+                restore_fn(data)
+                logger.info("Loaded persisted state for %s", name)
+            except Exception as e:
+                logger.warning("Failed to restore persisted state for %s: %s", name, e)
 
 
 def _run_init_scripts():
@@ -657,6 +720,10 @@ def _reset_all_state():
 
     logger.info("State reset complete")
 
+    # Reset account registry and session store
+    account_registry.reset()
+    _session_store.clear()
+
 
 def _pid_file(port: int) -> str:
     return os.path.join(tempfile.gettempdir(), f"ministack-{port}.pid")
@@ -709,7 +776,7 @@ def main():
             f.write(str(proc.pid))
         print(f"MiniStack started in background (PID {proc.pid}) on port {port}.")
         print(f"  Logs: {log_file}")
-        print(f"  Stop: ministack --stop")
+        print("  Stop: ministack --stop")
         return
 
     # Foreground — write PID file and clean up on exit

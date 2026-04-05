@@ -15,51 +15,37 @@ Supports: CreateLogGroup, DeleteLogGroup, DescribeLogGroups,
 """
 
 import base64
-import copy
-import os
 import fnmatch
 import json
 import logging
+import os
 import time
 
+from ministack.core.account_context import get_account_id
 from ministack.core.responses import error_response_json, json_response, new_uuid
+from ministack.core.scoped_state import ScopedStateStore
 
 logger = logging.getLogger("logs")
 
-ACCOUNT_ID = "000000000000"
 REGION = os.environ.get("MINISTACK_REGION", "us-east-1")
 
-from ministack.core.persistence import load_state, PERSIST_STATE
+from ministack.core.persistence import PERSIST_STATE, load_state
 
-_log_groups: dict = {}
-# group_name -> {
-#   arn, creationTime, retentionInDays (int|None), tags: {str: str},
-#   subscriptionFilters: {filterName: {filterName, logGroupName, filterPattern,
-#                                      destinationArn, roleArn, distribution, creationTime}},
-#   streams: {stream_name: {events: [{timestamp, message, ingestionTime}],
-#             uploadSequenceToken, creationTime,
-#             firstEventTimestamp, lastEventTimestamp, lastIngestionTime}},
-# }
-
-_destinations: dict = {}
-# dest_name -> {destinationName, targetArn, roleArn, accessPolicy, arn, creationTime}
-
-_metric_filters: dict = {}
-# (log_group_name, filter_name) -> {filterName, logGroupName, filterPattern, metricTransformations, creationTime}
-
-_queries: dict = {}
-# query_id -> {queryId, logGroupName, startTime, endTime, queryString, status}
+_log_groups = ScopedStateStore()
+_destinations = ScopedStateStore()
+_metric_filters = ScopedStateStore()
+_queries = ScopedStateStore()
 
 
 # ── Persistence ────────────────────────────────────────────
 
 def get_state():
-    return {"log_groups": copy.deepcopy(_log_groups)}
+    return {"log_groups": _log_groups.get_all_state()}
 
 
 def restore_state(data):
     if data:
-        _log_groups.update(data.get("log_groups", {}))
+        _log_groups.restore_all_state(data.get("log_groups", {}))
 
 
 _restored = load_state("cloudwatch_logs")
@@ -72,7 +58,7 @@ if _restored:
 # ---------------------------------------------------------------------------
 
 def _make_group_arn(name):
-    return f"arn:aws:logs:{REGION}:{ACCOUNT_ID}:log-group:{name}:*"
+    return f"arn:aws:logs:{REGION}:{get_account_id()}:log-group:{name}:*"
 
 
 def _resolve_group_by_arn(arn):
@@ -318,7 +304,7 @@ def _describe_log_streams(data):
             "creationTime": s["creationTime"],
             "storedBytes": sum(len(e.get("message", "")) for e in s["events"]),
             "uploadSequenceToken": s["uploadSequenceToken"],
-            "arn": f"arn:aws:logs:{REGION}:{ACCOUNT_ID}:log-group:{group}:log-stream:{n}",
+            "arn": f"arn:aws:logs:{REGION}:{get_account_id()}:log-group:{group}:log-stream:{n}",
         }
         if s.get("firstEventTimestamp") is not None:
             entry["firstEventTimestamp"] = s["firstEventTimestamp"]
@@ -702,7 +688,7 @@ def _put_destination(data):
     name = data.get("destinationName")
     if not name:
         return error_response_json("InvalidParameterException", "destinationName is required.", 400)
-    dest_arn = f"arn:aws:logs:{REGION}:{ACCOUNT_ID}:destination:{name}"
+    dest_arn = f"arn:aws:logs:{REGION}:{get_account_id()}:destination:{name}"
     _destinations[name] = {
         "destinationName": name,
         "targetArn": data.get("targetArn", ""),
@@ -868,7 +854,7 @@ def _stop_query(data):
 
 
 def reset():
-    _log_groups.clear()
-    _destinations.clear()
-    _metric_filters.clear()
-    _queries.clear()
+    _log_groups.clear_all()
+    _destinations.clear_all()
+    _metric_filters.clear_all()
+    _queries.clear_all()

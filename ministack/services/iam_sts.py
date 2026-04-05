@@ -28,62 +28,73 @@ STS actions:
   GetCallerIdentity, AssumeRole, GetSessionToken.
 """
 
-import copy
 import json
-import os
 import logging
+import os
+import re
 import time
 from urllib.parse import parse_qs
 from urllib.parse import quote as _url_quote
 
+from ministack.core.account_context import get_account_id
 from ministack.core.responses import new_uuid
+from ministack.core.scoped_state import ScopedStateStore
 
 logger = logging.getLogger("iam")
 
-ACCOUNT_ID = "000000000000"
 REGION = os.environ.get("MINISTACK_REGION", "us-east-1")
 
 # ---------------------------------------------------------------------------
 # Module-level state
 # ---------------------------------------------------------------------------
-from ministack.core.persistence import load_state, PERSIST_STATE
+from ministack.core.persistence import PERSIST_STATE, load_state
 
-_users: dict = {}
-_roles: dict = {}
-_policies: dict = {}
-_access_keys: dict = {}
-_instance_profiles: dict = {}
-_groups: dict = {}
-_user_inline_policies: dict = {}
-_oidc_providers: dict = {}
-_service_linked_role_deletion_tasks: dict = {}
+_users = ScopedStateStore()
+_roles = ScopedStateStore()
+_policies = ScopedStateStore()
+_access_keys = ScopedStateStore()
+_instance_profiles = ScopedStateStore()
+_groups = ScopedStateStore()
+_user_inline_policies = ScopedStateStore()
+_oidc_providers = ScopedStateStore()
+_service_linked_role_deletion_tasks = ScopedStateStore()
+
+# Session store: maps session tokens → target account IDs (for cross-account AssumeRole).
+# This reference is set by app.py via set_session_store() so both modules share the same dict.
+_session_store: dict[str, str] = {}
+
+
+def set_session_store(store: dict[str, str]):
+    """Set the shared session store reference (called from app.py at startup)."""
+    global _session_store
+    _session_store = store
 
 
 # ── Persistence ────────────────────────────────────────────
 
 def get_state():
     return {
-        "users": copy.deepcopy(_users),
-        "roles": copy.deepcopy(_roles),
-        "policies": copy.deepcopy(_policies),
-        "groups": copy.deepcopy(_groups),
-        "instance_profiles": copy.deepcopy(_instance_profiles),
-        "access_keys": copy.deepcopy(_access_keys),
-        "oidc_providers": copy.deepcopy(_oidc_providers),
-        "service_linked_role_deletion_tasks": copy.deepcopy(_service_linked_role_deletion_tasks),
+        "users": _users.get_all_state(),
+        "roles": _roles.get_all_state(),
+        "policies": _policies.get_all_state(),
+        "groups": _groups.get_all_state(),
+        "instance_profiles": _instance_profiles.get_all_state(),
+        "access_keys": _access_keys.get_all_state(),
+        "oidc_providers": _oidc_providers.get_all_state(),
+        "service_linked_role_deletion_tasks": _service_linked_role_deletion_tasks.get_all_state(),
     }
 
 
 def restore_state(data):
     if data:
-        _users.update(data.get("users", {}))
-        _roles.update(data.get("roles", {}))
-        _policies.update(data.get("policies", {}))
-        _groups.update(data.get("groups", {}))
-        _instance_profiles.update(data.get("instance_profiles", {}))
-        _access_keys.update(data.get("access_keys", {}))
-        _oidc_providers.update(data.get("oidc_providers", {}))
-        _service_linked_role_deletion_tasks.update(data.get("service_linked_role_deletion_tasks", {}))
+        _users.restore_all_state(data.get("users", {}))
+        _roles.restore_all_state(data.get("roles", {}))
+        _policies.restore_all_state(data.get("policies", {}))
+        _groups.restore_all_state(data.get("groups", {}))
+        _instance_profiles.restore_all_state(data.get("instance_profiles", {}))
+        _access_keys.restore_all_state(data.get("access_keys", {}))
+        _oidc_providers.restore_all_state(data.get("oidc_providers", {}))
+        _service_linked_role_deletion_tasks.restore_all_state(data.get("service_linked_role_deletion_tasks", {}))
 
 
 _restored = load_state("iam")
@@ -117,7 +128,7 @@ def _create_user(p):
     path = _p(p, "Path") or "/"
     _users[name] = {
         "UserName": name,
-        "Arn": f"arn:aws:iam::{ACCOUNT_ID}:user{path}{name}" if path != "/" else f"arn:aws:iam::{ACCOUNT_ID}:user/{name}",
+        "Arn": f"arn:aws:iam::{get_account_id()}:user{path}{name}" if path != "/" else f"arn:aws:iam::{get_account_id()}:user/{name}",
         "UserId": _gen_id("AIDA"),
         "CreateDate": _now(),
         "Path": path,
@@ -135,8 +146,8 @@ def _get_user(p):
         return _xml(200, "GetUserResponse",
                     "<GetUserResult><User>"
                     f"<UserName>root</UserName>"
-                    f"<UserId>{ACCOUNT_ID}</UserId>"
-                    f"<Arn>arn:aws:iam::{ACCOUNT_ID}:root</Arn>"
+                    f"<UserId>{get_account_id()}</UserId>"
+                    f"<Arn>arn:aws:iam::{get_account_id()}:root</Arn>"
                     "<Path>/</Path>"
                     f"<CreateDate>{_now()}</CreateDate>"
                     "</User></GetUserResult>",
@@ -189,7 +200,7 @@ def _create_role(p):
     path = _p(p, "Path") or "/"
     _roles[name] = {
         "RoleName": name,
-        "Arn": f"arn:aws:iam::{ACCOUNT_ID}:role{path}{name}" if path != "/" else f"arn:aws:iam::{ACCOUNT_ID}:role/{name}",
+        "Arn": f"arn:aws:iam::{get_account_id()}:role{path}{name}" if path != "/" else f"arn:aws:iam::{get_account_id()}:role/{name}",
         "RoleId": _gen_id("AROA"),
         "CreateDate": _now(),
         "Path": path,
@@ -274,7 +285,7 @@ def _update_assume_role_policy(p):
 def _create_policy(p):
     name = _p(p, "PolicyName")
     path = _p(p, "Path") or "/"
-    arn = f"arn:aws:iam::{ACCOUNT_ID}:policy{path}{name}" if path != "/" else f"arn:aws:iam::{ACCOUNT_ID}:policy/{name}"
+    arn = f"arn:aws:iam::{get_account_id()}:policy{path}{name}" if path != "/" else f"arn:aws:iam::{get_account_id()}:policy/{name}"
     if arn in _policies:
         return _error(409, "EntityAlreadyExists",
                       f"A policy called {name} already exists.", ns="iam")
@@ -671,9 +682,9 @@ def _create_instance_profile(p):
                       f"Instance profile {name} already exists.", ns="iam")
     path = _p(p, "Path") or "/"
     ip_id = _gen_id("AIPA")
-    arn = (f"arn:aws:iam::{ACCOUNT_ID}:instance-profile{path}{name}"
+    arn = (f"arn:aws:iam::{get_account_id()}:instance-profile{path}{name}"
            if path != "/" else
-           f"arn:aws:iam::{ACCOUNT_ID}:instance-profile/{name}")
+           f"arn:aws:iam::{get_account_id()}:instance-profile/{name}")
     _instance_profiles[name] = {
         "InstanceProfileName": name,
         "InstanceProfileId": ip_id,
@@ -920,7 +931,7 @@ def _create_group(p):
     _groups[name] = {
         "GroupName": name,
         "GroupId": _gen_id("AGPA"),
-        "Arn": f"arn:aws:iam::{ACCOUNT_ID}:group{path}{name}" if path != "/" else f"arn:aws:iam::{ACCOUNT_ID}:group/{name}",
+        "Arn": f"arn:aws:iam::{get_account_id()}:group{path}{name}" if path != "/" else f"arn:aws:iam::{get_account_id()}:group/{name}",
         "Path": path,
         "CreateDate": _now(),
         "Users": [],
@@ -1107,7 +1118,7 @@ def _create_service_linked_role(p):
 
     _roles[role_name] = {
         "RoleName": role_name,
-        "Arn": f"arn:aws:iam::{ACCOUNT_ID}:role{path}{role_name}",
+        "Arn": f"arn:aws:iam::{get_account_id()}:role{path}{role_name}",
         "RoleId": _gen_id("AROA"),
         "CreateDate": _now(),
         "Path": path,
@@ -1186,7 +1197,7 @@ def _create_oidc_provider(p):
         idx += 1
 
     host = url.replace("https://", "").replace("http://", "").rstrip("/")
-    arn = f"arn:aws:iam::{ACCOUNT_ID}:oidc-provider/{host}"
+    arn = f"arn:aws:iam::{get_account_id()}:oidc-provider/{host}"
 
     if arn in _oidc_providers:
         return _error(409, "EntityAlreadyExists",
@@ -1286,6 +1297,69 @@ def _list_policy_tags(p):
 # ===================================================================== STS
 # =====================================================================
 
+# Regex to extract account ID from a role ARN: arn:aws:iam::{account_id}:role/...
+_ROLE_ARN_ACCOUNT_RE = re.compile(r"^arn:aws:iam::(\d{12}):role/")
+
+
+def _parse_account_from_role_arn(role_arn: str) -> str | None:
+    """Extract the 12-digit account ID from a role ARN, or None if invalid."""
+    m = _ROLE_ARN_ACCOUNT_RE.match(role_arn)
+    return m.group(1) if m else None
+
+
+def _extract_role_name_from_arn(role_arn: str) -> str | None:
+    """Extract the role name (with optional path) from a role ARN."""
+    # arn:aws:iam::123456789012:role/MyRole  or  arn:aws:iam::123456789012:role/path/MyRole
+    parts = role_arn.split(":role/", 1)
+    if len(parts) == 2 and parts[1]:
+        # The role name is the last segment after any path
+        segments = parts[1].rstrip("/").rsplit("/", 1)
+        return segments[-1]
+    return None
+
+
+def _check_trust_policy(trust_policy_doc: str, caller_account: str) -> bool:
+    """Check whether a role's trust policy permits the caller account.
+
+    Looks for the caller account in the Principal field of any Allow statement.
+    Accepts:
+      - "arn:aws:iam::{caller_account}:root"
+      - "{caller_account}"
+      - "*"
+    """
+    try:
+        policy = json.loads(trust_policy_doc) if isinstance(trust_policy_doc, str) else trust_policy_doc
+    except (json.JSONDecodeError, TypeError):
+        return False
+
+    statements = policy.get("Statement", [])
+    if isinstance(statements, dict):
+        statements = [statements]
+
+    for stmt in statements:
+        if stmt.get("Effect") != "Allow":
+            continue
+        principal = stmt.get("Principal", {})
+        # Principal can be "*", a string, or {"AWS": ...}
+        if principal == "*":
+            return True
+        if isinstance(principal, str):
+            principals = [principal]
+        elif isinstance(principal, dict):
+            aws_val = principal.get("AWS", [])
+            principals = [aws_val] if isinstance(aws_val, str) else list(aws_val)
+        else:
+            continue
+
+        for p in principals:
+            if p == "*":
+                return True
+            if p == caller_account:
+                return True
+            if p == f"arn:aws:iam::{caller_account}:root":
+                return True
+    return False
+
 async def handle_sts_request(method, path, headers, body, query_params):
     params = dict(query_params)
     if method == "POST" and body:
@@ -1297,9 +1371,9 @@ async def handle_sts_request(method, path, headers, body, query_params):
     if action == "GetCallerIdentity":
         return _xml(200, "GetCallerIdentityResponse",
                     f"<GetCallerIdentityResult>"
-                    f"<Arn>arn:aws:iam::{ACCOUNT_ID}:root</Arn>"
-                    f"<UserId>{ACCOUNT_ID}</UserId>"
-                    f"<Account>{ACCOUNT_ID}</Account>"
+                    f"<Arn>arn:aws:iam::{get_account_id()}:root</Arn>"
+                    f"<UserId>{get_account_id()}</UserId>"
+                    f"<Account>{get_account_id()}</Account>"
                     f"</GetCallerIdentityResult>",
                     ns="sts")
 
@@ -1307,14 +1381,41 @@ async def handle_sts_request(method, path, headers, body, query_params):
         role_arn = _p(params, "RoleArn")
         session_name = _p(params, "RoleSessionName")
         duration = int(_p(params, "DurationSeconds") or 3600)
+
+        caller_account = get_account_id()
+        target_account = _parse_account_from_role_arn(role_arn) or caller_account
+        role_name = _extract_role_name_from_arn(role_arn)
+
+        # Look up the role in the target account's IAM namespace
+        if target_account == caller_account:
+            target_roles = dict(_roles)
+        else:
+            target_roles = _roles.get_for_account(target_account)
+
+        role = target_roles.get(role_name) if role_name else None
+        if not role:
+            return _error(404, "NoSuchEntity",
+                          f"Role {role_arn} not found.", ns="sts")
+
+        # For cross-account, validate the trust policy permits the caller
+        if target_account != caller_account:
+            trust_doc = role.get("AssumeRolePolicyDocument", "")
+            if not _check_trust_policy(trust_doc, caller_account):
+                return _error(403, "AccessDenied",
+                              f"User: arn:aws:iam::{caller_account}:root is not authorized to perform: "
+                              f"sts:AssumeRole on resource: {role_arn}",
+                              ns="sts")
+
         expiration = _future(duration)
         access_key = _gen_session_access_key()
         secret_key = _gen_secret()
         session_token = _gen_session_token()
         role_id = "AROA" + new_uuid().replace("-", "")[:17].upper()
-        assumed_arn = role_arn.replace(":role/", ":assumed-role/", 1)
-        if not assumed_arn.endswith(f"/{session_name}"):
-            assumed_arn = f"{assumed_arn}/{session_name}"
+
+        # Store session token → target account mapping for credential resolution
+        _session_store[session_token] = target_account
+
+        assumed_arn = f"arn:aws:sts::{target_account}:assumed-role/{role_name}/{session_name}"
         return _xml(200, "AssumeRoleResponse",
                     f"<AssumeRoleResult>"
                     f"<Credentials>"
@@ -1612,12 +1713,12 @@ _IAM_HANDLERS = {
 
 
 def reset():
-    _users.clear()
-    _roles.clear()
-    _policies.clear()
-    _access_keys.clear()
-    _instance_profiles.clear()
-    _groups.clear()
-    _user_inline_policies.clear()
-    _oidc_providers.clear()
-    _service_linked_role_deletion_tasks.clear()
+    _users.clear_all()
+    _roles.clear_all()
+    _policies.clear_all()
+    _access_keys.clear_all()
+    _instance_profiles.clear_all()
+    _groups.clear_all()
+    _user_inline_policies.clear_all()
+    _oidc_providers.clear_all()
+    _service_linked_role_deletion_tasks.clear_all()

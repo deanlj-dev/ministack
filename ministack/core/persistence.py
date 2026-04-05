@@ -2,6 +2,11 @@
 State persistence for MiniStack services.
 When PERSIST_STATE=1, service state is saved to STATE_DIR on shutdown
 and reloaded on startup.
+
+State is organized per-account: each service's get_state() returns a dict
+whose values are per-account dicts produced by ScopedStateStore.get_all_state(),
+e.g. {"queues": {"000000000000": {...}, "123456789012": {...}}}.
+The JSON serialization naturally supports this nested structure.
 """
 
 import json

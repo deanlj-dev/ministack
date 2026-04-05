@@ -35,9 +35,12 @@ htmlcov/
 # IDE
 .vscode/settings.json
 .idea/
+.kiro/
+.claude/
 *.swp
 *.swo
 .DS_Store
+CLAUDE.md
 
 # Docker
 data/

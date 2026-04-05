@@ -13,28 +13,28 @@ Supports: CreateStream, DeleteStream, DescribeStream, DescribeStreamSummary,
 """
 
 import base64
-import copy
-import os
 import hashlib
 import json
 import logging
+import os
 import threading
 import time
 
+from ministack.core.account_context import get_account_id
 from ministack.core.responses import error_response_json, json_response, new_uuid
+from ministack.core.scoped_state import ScopedStateStore
 
 logger = logging.getLogger("kinesis")
 
-ACCOUNT_ID = "000000000000"
 REGION = os.environ.get("MINISTACK_REGION", "us-east-1")
 MAX_HASH_KEY = (2**128) - 1
 ITERATOR_EXPIRY_SECONDS = 300
 
-from ministack.core.persistence import load_state, PERSIST_STATE
+from ministack.core.persistence import PERSIST_STATE, load_state
 
-_streams: dict = {}
-_shard_iterators: dict = {}
-_consumers: dict = {}
+_streams = ScopedStateStore()
+_shard_iterators = ScopedStateStore()
+_consumers = ScopedStateStore()
 _sequence_counter = 0
 _sequence_lock = threading.Lock()
 
@@ -42,12 +42,12 @@ _sequence_lock = threading.Lock()
 # ── Persistence ────────────────────────────────────────────
 
 def get_state():
-    return {"streams": copy.deepcopy(_streams)}
+    return {"streams": _streams.get_all_state()}
 
 
 def restore_state(data):
     if data:
-        _streams.update(data.get("streams", {}))
+        _streams.restore_all_state(data.get("streams", {}))
 
 
 _restored = load_state("kinesis")
@@ -199,7 +199,7 @@ def _create_stream(data):
     if shard_count < 1:
         return error_response_json("ValidationException", "ShardCount must be at least 1", 400)
 
-    arn = f"arn:aws:kinesis:{REGION}:{ACCOUNT_ID}:stream/{name}"
+    arn = f"arn:aws:kinesis:{REGION}:{get_account_id()}:stream/{name}"
     mode = data.get("StreamModeDetails", {}).get("StreamMode", "PROVISIONED")
     _streams[name] = {
         "StreamName": name,
@@ -919,6 +919,6 @@ def _stream_desc(stream, shard_ids=None):
 
 
 def reset():
-    _streams.clear()
-    _shard_iterators.clear()
-    _consumers.clear()
+    _streams.clear_all()
+    _shard_iterators.clear_all()
+    _consumers.clear_all()

@@ -10,47 +10,48 @@ Uses X-Amz-Target header for action routing (JSON API).
 """
 
 import copy
-import os
 import json
 import logging
+import os
 import re
 import threading
 import time
 from collections import defaultdict
 from decimal import Decimal, InvalidOperation
 
+from ministack.core.account_context import get_account_id
 from ministack.core.responses import (
     error_response_json,
     json_response,
     new_uuid,
     now_iso,
 )
+from ministack.core.scoped_state import ScopedStateStore
 
 logger = logging.getLogger("dynamodb")
 
-ACCOUNT_ID = "000000000000"
 REGION = os.environ.get("MINISTACK_REGION", "us-east-1")
 
-from ministack.core.persistence import load_state, PERSIST_STATE
+from ministack.core.persistence import PERSIST_STATE, load_state
 
-_tables: dict = {}
-_tags: dict = {}
-_ttl_settings: dict = {}
-_pitr_settings: dict = {}
+_tables = ScopedStateStore()
+_tags = ScopedStateStore()
+_ttl_settings = ScopedStateStore()
+_pitr_settings = ScopedStateStore()
 _lock = threading.Lock()
 
 
 # ── Persistence ────────────────────────────────────────────
 
 def get_state():
-    return {"tables": copy.deepcopy(_tables), "tags": copy.deepcopy(_tags), "ttl_settings": copy.deepcopy(_ttl_settings)}
+    return {"tables": _tables.get_all_state(), "tags": _tags.get_all_state(), "ttl_settings": _ttl_settings.get_all_state()}
 
 
 def restore_state(data):
     if data:
-        _tables.update(data.get("tables", {}))
-        _tags.update(data.get("tags", {}))
-        _ttl_settings.update(data.get("ttl_settings", {}))
+        _tables.restore_all_state(data.get("tables", {}))
+        _tags.restore_all_state(data.get("tags", {}))
+        _ttl_settings.restore_all_state(data.get("ttl_settings", {}))
 
 
 _restored = load_state("dynamodb")
@@ -59,7 +60,7 @@ if _restored:
 
 # DynamoDB Streams: table_name -> list of stream records
 # Each record follows the DynamoDB Streams event format consumed by Lambda ESMs.
-_stream_records: dict = {}
+_stream_records = ScopedStateStore()
 _stream_seq_counter = 0
 _stream_seq_lock = threading.Lock()
 
@@ -222,11 +223,11 @@ def _create_table(data):
     for gsi in gsis:
         gsi.setdefault("IndexStatus", "ACTIVE")
         gsi.setdefault("ProvisionedThroughput", {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5})
-        gsi["IndexArn"] = f"arn:aws:dynamodb:{REGION}:{ACCOUNT_ID}:table/{name}/index/{gsi['IndexName']}"
+        gsi["IndexArn"] = f"arn:aws:dynamodb:{REGION}:{get_account_id()}:table/{name}/index/{gsi['IndexName']}"
         gsi["IndexSizeBytes"] = 0
         gsi["ItemCount"] = 0
     for lsi in lsis:
-        lsi["IndexArn"] = f"arn:aws:dynamodb:{REGION}:{ACCOUNT_ID}:table/{name}/index/{lsi['IndexName']}"
+        lsi["IndexArn"] = f"arn:aws:dynamodb:{REGION}:{get_account_id()}:table/{name}/index/{lsi['IndexName']}"
         lsi["IndexSizeBytes"] = 0
         lsi["ItemCount"] = 0
 
@@ -241,7 +242,7 @@ def _create_table(data):
         "CreationDateTime": time.time(),
         "ItemCount": 0,
         "TableSizeBytes": 0,
-        "TableArn": f"arn:aws:dynamodb:{REGION}:{ACCOUNT_ID}:table/{name}",
+        "TableArn": f"arn:aws:dynamodb:{REGION}:{get_account_id()}:table/{name}",
         "TableId": new_uuid(),
         "GlobalSecondaryIndexes": gsis,
         "LocalSecondaryIndexes": lsis,
@@ -306,7 +307,7 @@ def _update_table(data):
             gsi_def = copy.deepcopy(update["Create"])
             gsi_def.setdefault("IndexStatus", "ACTIVE")
             gsi_def.setdefault("ProvisionedThroughput", {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5})
-            gsi_def["IndexArn"] = f"arn:aws:dynamodb:{REGION}:{ACCOUNT_ID}:table/{name}/index/{gsi_def['IndexName']}"
+            gsi_def["IndexArn"] = f"arn:aws:dynamodb:{REGION}:{get_account_id()}:table/{name}/index/{gsi_def['IndexName']}"
             gsi_def["IndexSizeBytes"] = 0
             gsi_def["ItemCount"] = 0
             table["GlobalSecondaryIndexes"].append(gsi_def)
@@ -1823,8 +1824,8 @@ def _diff_attributes(old_item, new_item, return_old=True):
 
 def reset():
     with _lock:
-        _tables.clear()
-        _tags.clear()
-        _ttl_settings.clear()
-        _pitr_settings.clear()
-        _stream_records.clear()
+        _tables.clear_all()
+        _tags.clear_all()
+        _ttl_settings.clear_all()
+        _pitr_settings.clear_all()
+        _stream_records.clear_all()

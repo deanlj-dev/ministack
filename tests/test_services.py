@@ -367,7 +367,7 @@ def test_s3_control_list_tags_for_resource(s3):
     """
     from conftest import make_client
     bkt = "intg-s3control-tags"
-    account_id = "123456789012"
+    account_id = "000000000000"
     s3.create_bucket(Bucket=bkt)
     s3.put_bucket_tagging(
         Bucket=bkt,

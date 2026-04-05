@@ -23,18 +23,20 @@ import re
 import string
 import time
 
+from ministack.core.account_context import get_account_id
+from ministack.core.scoped_state import ScopedStateStore
+
 logger = logging.getLogger("efs")
 
-ACCOUNT_ID = os.environ.get("MINISTACK_ACCOUNT_ID", "000000000000")
 REGION = os.environ.get("MINISTACK_REGION", "us-east-1")
 
 # ---------------------------------------------------------------------------
 # State
 # ---------------------------------------------------------------------------
 
-_file_systems: dict = {}    # fs_id -> fs record
-_mount_targets: dict = {}   # mt_id -> mount target record
-_access_points: dict = {}   # ap_id -> access point record
+_file_systems = ScopedStateStore()    # fs_id -> fs record
+_mount_targets = ScopedStateStore()   # mt_id -> mount target record
+_access_points = ScopedStateStore()   # ap_id -> access point record
 
 # ---------------------------------------------------------------------------
 # ID generators
@@ -71,7 +73,7 @@ def _create_file_system(body):
             return _json(200, _fs_response(fs))
 
     fs_id = _fs_id()
-    arn = f"arn:aws:elasticfilesystem:{REGION}:{ACCOUNT_ID}:file-system/{fs_id}"
+    arn = f"arn:aws:elasticfilesystem:{REGION}:{get_account_id()}:file-system/{fs_id}"
     now = _now_iso()
 
     record = {
@@ -87,7 +89,7 @@ def _create_file_system(body):
         "Encrypted": encrypted,
         "KmsKeyId": kms_key_id,
         "Tags": tags,
-        "OwnerId": ACCOUNT_ID,
+        "OwnerId": get_account_id(),
         "Name": next((t["Value"] for t in tags if t["Key"] == "Name"), ""),
     }
     if provisioned_throughput:
@@ -155,7 +157,7 @@ def _create_mount_target(body):
         return _error(404, "FileSystemNotFound", f"File system '{fs_id}' does not exist.")
 
     mt_id = _mt_id()
-    arn = f"arn:aws:elasticfilesystem:{REGION}:{ACCOUNT_ID}:file-system/{fs_id}/mount-target/{mt_id}"
+    arn = f"arn:aws:elasticfilesystem:{REGION}:{get_account_id()}:file-system/{fs_id}/mount-target/{mt_id}"
     now = _now_iso()
 
     record = {
@@ -168,7 +170,7 @@ def _create_mount_target(body):
         "LifeCycleState": "available",
         "IpAddress": ip_address,
         "NetworkInterfaceId": f"eni-{random.choices(string.hexdigits[:16], k=17)}",
-        "OwnerId": ACCOUNT_ID,
+        "OwnerId": get_account_id(),
         "MountTargetArn": arn,
         "SecurityGroups": security_groups,
     }
@@ -235,7 +237,7 @@ def _create_access_point(body):
         return _error(404, "FileSystemNotFound", f"File system '{fs_id}' does not exist.")
 
     ap_id = _ap_id()
-    arn = f"arn:aws:elasticfilesystem:{REGION}:{ACCOUNT_ID}:access-point/{ap_id}"
+    arn = f"arn:aws:elasticfilesystem:{REGION}:{get_account_id()}:access-point/{ap_id}"
     now = _now_iso()
     tags = body.get("Tags", [])
 
@@ -248,7 +250,7 @@ def _create_access_point(body):
         "PosixUser": body.get("PosixUser", {}),
         "RootDirectory": body.get("RootDirectory", {"Path": "/"}),
         "Tags": tags,
-        "OwnerId": ACCOUNT_ID,
+        "OwnerId": get_account_id(),
         "Name": next((t["Value"] for t in tags if t["Key"] == "Name"), ""),
     }
     _access_points[ap_id] = record
@@ -331,8 +333,8 @@ def _find_resource(resource_id):
 # Lifecycle / Backup / Account (stubs)
 # ---------------------------------------------------------------------------
 
-_lifecycle_configs: dict = {}
-_backup_policies: dict = {}
+_lifecycle_configs = ScopedStateStore()
+_backup_policies = ScopedStateStore()
 
 def _put_lifecycle_configuration(fs_id, body):
     fs = _file_systems.get(fs_id)
@@ -502,8 +504,8 @@ def _error(status, code, message):
 # ---------------------------------------------------------------------------
 
 def reset():
-    _file_systems.clear()
-    _mount_targets.clear()
-    _access_points.clear()
-    _lifecycle_configs.clear()
-    _backup_policies.clear()
+    _file_systems.clear_all()
+    _mount_targets.clear_all()
+    _access_points.clear_all()
+    _lifecycle_configs.clear_all()
+    _backup_policies.clear_all()

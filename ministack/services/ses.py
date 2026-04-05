@@ -23,10 +23,10 @@ Send statistics aggregated into 15-minute buckets per AWS spec.
 """
 
 import base64
-import os
 import hashlib
 import json
 import logging
+import os
 import re
 import time
 from datetime import datetime, timezone
@@ -34,17 +34,18 @@ from email import message_from_bytes
 from email.policy import default as default_policy
 from urllib.parse import parse_qs, unquote
 
+from ministack.core.account_context import get_account_id
 from ministack.core.responses import new_uuid
+from ministack.core.scoped_state import ScopedStateStore
 
 logger = logging.getLogger("ses")
 
-ACCOUNT_ID = "000000000000"
 REGION = os.environ.get("MINISTACK_REGION", "us-east-1")
 
-_identities: dict = {}
+_identities = ScopedStateStore()
 _sent_emails: list = []
-_templates: dict = {}
-_configuration_sets: dict = {}
+_templates = ScopedStateStore()
+_configuration_sets = ScopedStateStore()
 
 
 # ---------------------------------------------------------------------------
@@ -1003,7 +1004,7 @@ def _json_error(code, message, status):
 
 
 def reset():
-    _identities.clear()
+    _identities.clear_all()
     _sent_emails.clear()
-    _templates.clear()
-    _configuration_sets.clear()
+    _templates.clear_all()
+    _configuration_sets.clear_all()

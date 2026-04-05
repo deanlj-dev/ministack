@@ -50,38 +50,39 @@ import time
 from urllib.parse import parse_qs
 from xml.sax.saxutils import escape as _esc
 
+from ministack.core.account_context import get_account_id
 from ministack.core.responses import new_uuid
+from ministack.core.scoped_state import ScopedStateStore
 
 logger = logging.getLogger("ec2")
 
-ACCOUNT_ID = os.environ.get("MINISTACK_ACCOUNT_ID", "000000000000")
 REGION = os.environ.get("MINISTACK_REGION", "us-east-1")
 
 # ---------------------------------------------------------------------------
 # State
 # ---------------------------------------------------------------------------
 
-_instances: dict = {}
-_security_groups: dict = {}
-_key_pairs: dict = {}
-_vpcs: dict = {}
-_subnets: dict = {}
-_internet_gateways: dict = {}
-_addresses: dict = {}       # allocation_id -> address record
-_tags: dict = {}            # resource_id -> [{"Key": ..., "Value": ...}]
-_route_tables: dict = {}    # rtb_id -> route table record
-_network_interfaces: dict = {}  # eni_id -> ENI record
-_vpc_endpoints: dict = {}   # vpce_id -> endpoint record
-_volumes: dict = {}         # vol_id -> volume record
-_snapshots: dict = {}       # snap_id -> snapshot record
-_nat_gateways: dict = {}    # nat_id -> NAT gateway record
-_network_acls: dict = {}    # acl_id -> network ACL record
-_flow_logs: dict = {}       # flow_log_id -> flow log record
-_vpc_peering: dict = {}     # pcx_id -> peering connection record
-_dhcp_options: dict = {}    # dopt_id -> DHCP options record
-_egress_igws: dict = {}     # eigw_id -> egress-only internet gateway record
+_instances = ScopedStateStore()
+_security_groups = ScopedStateStore()
+_key_pairs = ScopedStateStore()
+_vpcs = ScopedStateStore()
+_subnets = ScopedStateStore()
+_internet_gateways = ScopedStateStore()
+_addresses = ScopedStateStore()       # allocation_id -> address record
+_tags = ScopedStateStore()            # resource_id -> [{"Key": ..., "Value": ...}]
+_route_tables = ScopedStateStore()    # rtb_id -> route table record
+_network_interfaces = ScopedStateStore()  # eni_id -> ENI record
+_vpc_endpoints = ScopedStateStore()   # vpce_id -> endpoint record
+_volumes = ScopedStateStore()         # vol_id -> volume record
+_snapshots = ScopedStateStore()       # snap_id -> snapshot record
+_nat_gateways = ScopedStateStore()    # nat_id -> NAT gateway record
+_network_acls = ScopedStateStore()    # acl_id -> network ACL record
+_flow_logs = ScopedStateStore()       # flow_log_id -> flow log record
+_vpc_peering = ScopedStateStore()     # pcx_id -> peering connection record
+_dhcp_options = ScopedStateStore()    # dopt_id -> DHCP options record
+_egress_igws = ScopedStateStore()     # eigw_id -> egress-only internet gateway record
 
-# Default VPC / subnet created at import time so DescribeVpcs always returns something
+# Default VPC / subnet constants
 _DEFAULT_VPC_ID = "vpc-00000001"
 _DEFAULT_SUBNET_ID = "subnet-00000001"
 _DEFAULT_SG_ID = "sg-00000001"
@@ -97,7 +98,7 @@ def _init_defaults():
             "IsDefault": True,
             "DhcpOptionsId": "dopt-00000001",
             "InstanceTenancy": "default",
-            "OwnerId": ACCOUNT_ID,
+            "OwnerId": get_account_id(),
         }
     if _DEFAULT_SUBNET_ID not in _subnets:
         _subnets[_DEFAULT_SUBNET_ID] = {
@@ -109,7 +110,7 @@ def _init_defaults():
             "State": "available",
             "DefaultForAz": True,
             "MapPublicIpOnLaunch": True,
-            "OwnerId": ACCOUNT_ID,
+            "OwnerId": get_account_id(),
         }
     if _DEFAULT_SG_ID not in _security_groups:
         _security_groups[_DEFAULT_SG_ID] = {
@@ -117,7 +118,7 @@ def _init_defaults():
             "GroupName": "default",
             "Description": "default VPC security group",
             "VpcId": _DEFAULT_VPC_ID,
-            "OwnerId": ACCOUNT_ID,
+            "OwnerId": get_account_id(),
             "IpPermissions": [],
             "IpPermissionsEgress": [
                 {"IpProtocol": "-1", "IpRanges": [{"CidrIp": "0.0.0.0/0"}],
@@ -127,7 +128,7 @@ def _init_defaults():
     if _DEFAULT_IGW_ID not in _internet_gateways:
         _internet_gateways[_DEFAULT_IGW_ID] = {
             "InternetGatewayId": _DEFAULT_IGW_ID,
-            "OwnerId": ACCOUNT_ID,
+            "OwnerId": get_account_id(),
             "Attachments": [{"VpcId": _DEFAULT_VPC_ID, "State": "available"}],
         }
     default_rtb = "rtb-00000001"
@@ -135,7 +136,7 @@ def _init_defaults():
         _route_tables[default_rtb] = {
             "RouteTableId": default_rtb,
             "VpcId": _DEFAULT_VPC_ID,
-            "OwnerId": ACCOUNT_ID,
+            "OwnerId": get_account_id(),
             "Routes": [
                 {"DestinationCidrBlock": "172.31.0.0/16", "GatewayId": "local",
                  "State": "active", "Origin": "CreateRouteTable"},
@@ -148,14 +149,12 @@ def _init_defaults():
         }
 
 
-_init_defaults()
-
-
 # ---------------------------------------------------------------------------
 # Request routing
 # ---------------------------------------------------------------------------
 
 async def handle_request(method, path, headers, body, query_params):
+    _init_defaults()
     params = dict(query_params)
     if method in ("POST", "PUT") and body:
         raw = body if isinstance(body, str) else body.decode("utf-8", errors="replace")
@@ -226,7 +225,7 @@ def _run_instances(p):
     items = "".join(_instance_xml(i) for i in created)
     inner = f"""<instancesSet>{items}</instancesSet>
     <reservationId>r-{new_uuid().replace('-','')[:17]}</reservationId>
-    <ownerId>{ACCOUNT_ID}</ownerId>
+    <ownerId>{get_account_id()}</ownerId>
     <groupSet/>"""
     return _xml(200, "RunInstancesResponse", inner)
 
@@ -253,7 +252,7 @@ def _describe_instances(p):
     items = "".join(
         f"""<item>
             <reservationId>r-{inst['InstanceId'][2:]}</reservationId>
-            <ownerId>{ACCOUNT_ID}</ownerId>
+            <ownerId>{get_account_id()}</ownerId>
             <groupSet/>
             <instancesSet>{_instance_xml(inst)}</instancesSet>
         </item>"""
@@ -336,7 +335,7 @@ def _describe_images(p):
             <imageId>{ami_id}</imageId>
             <imageLocation>{name}</imageLocation>
             <imageState>available</imageState>
-            <imageOwnerId>{ACCOUNT_ID}</imageOwnerId>
+            <imageOwnerId>{get_account_id()}</imageOwnerId>
             <isPublic>true</isPublic>
             <architecture>x86_64</architecture>
             <imageType>machine</imageType>
@@ -371,7 +370,7 @@ def _create_security_group(p):
         "GroupName": name,
         "Description": desc,
         "VpcId": vpc_id,
-        "OwnerId": ACCOUNT_ID,
+        "OwnerId": get_account_id(),
         "IpPermissions": [],
         "IpPermissionsEgress": [
             {"IpProtocol": "-1", "IpRanges": [{"CidrIp": "0.0.0.0/0"}],
@@ -540,7 +539,7 @@ def _create_vpc(p):
         "IsDefault": False,
         "DhcpOptionsId": "dopt-00000001",
         "InstanceTenancy": _p(p, "InstanceTenancy") or "default",
-        "OwnerId": ACCOUNT_ID,
+        "OwnerId": get_account_id(),
     }
     return _xml(200, "CreateVpcResponse", _vpc_fields_xml(_vpcs[vpc_id], tag="vpc"))
 
@@ -581,7 +580,7 @@ def _create_subnet(p):
         "State": "available",
         "DefaultForAz": False,
         "MapPublicIpOnLaunch": False,
-        "OwnerId": ACCOUNT_ID,
+        "OwnerId": get_account_id(),
     }
     return _xml(200, "CreateSubnetResponse", _subnet_fields_xml(_subnets[subnet_id], tag="subnet"))
 
@@ -603,7 +602,7 @@ def _create_internet_gateway(p):
     igw_id = _new_igw_id()
     _internet_gateways[igw_id] = {
         "InternetGatewayId": igw_id,
-        "OwnerId": ACCOUNT_ID,
+        "OwnerId": get_account_id(),
         "Attachments": [],
     }
     return _xml(200, "CreateInternetGatewayResponse",
@@ -686,7 +685,7 @@ def _create_route_table(p):
     _route_tables[rtb_id] = {
         "RouteTableId": rtb_id,
         "VpcId": vpc_id,
-        "OwnerId": ACCOUNT_ID,
+        "OwnerId": get_account_id(),
         "Routes": [
             {"DestinationCidrBlock": _vpcs.get(vpc_id, {}).get("CidrBlock", "10.0.0.0/16"),
              "GatewayId": "local", "State": "active", "Origin": "CreateRouteTable"},
@@ -808,7 +807,7 @@ def _create_network_interface(p):
         "VpcId": _subnets.get(subnet_id, {}).get("VpcId", _DEFAULT_VPC_ID),
         "AvailabilityZone": az,
         "Description": description,
-        "OwnerId": ACCOUNT_ID,
+        "OwnerId": get_account_id(),
         "Status": "available",
         "PrivateIpAddress": private_ip,
         "InterfaceType": "interface",
@@ -891,7 +890,7 @@ def _create_vpc_endpoint(p):
         "State": "available",
         "RouteTableIds": _parse_member_list(p, "RouteTableId"),
         "SubnetIds": _parse_member_list(p, "SubnetId"),
-        "OwnerId": ACCOUNT_ID,
+        "OwnerId": get_account_id(),
     }
     return _xml(200, "CreateVpcEndpointResponse",
                 _vpce_fields_xml(_vpc_endpoints[vpce_id], tag="vpcEndpoint"))
@@ -1274,7 +1273,7 @@ def _create_snapshot(p):
         "State": "completed",
         "StartTime": now,
         "Progress": "100%",
-        "OwnerId": ACCOUNT_ID,
+        "OwnerId": get_account_id(),
         "Encrypted": vol["Encrypted"],
         "StorageTier": "standard",
     }
@@ -1440,7 +1439,7 @@ def _vpc_xml(vpc):
 def _subnet_fields_xml(subnet, tag="item"):
     return f"""<{tag}>
         <subnetId>{subnet['SubnetId']}</subnetId>
-        <subnetArn>arn:aws:ec2:{REGION}:{ACCOUNT_ID}:subnet/{subnet['SubnetId']}</subnetArn>
+        <subnetArn>arn:aws:ec2:{REGION}:{get_account_id()}:subnet/{subnet['SubnetId']}</subnetArn>
         <state>{subnet['State']}</state>
         <vpcId>{subnet['VpcId']}</vpcId>
         <cidrBlock>{subnet['CidrBlock']}</cidrBlock>
@@ -1827,7 +1826,7 @@ def _create_network_acl(params):
         "Entries": [],
         "Associations": [],
         "Tags": tags,
-        "OwnerId": ACCOUNT_ID,
+        "OwnerId": get_account_id(),
     }
     _network_acls[acl_id] = record
     if tags:
@@ -1839,7 +1838,7 @@ def _create_network_acl(params):
         <entrySet/>
         <associationSet/>
         <tagSet/>
-        <ownerId>{ACCOUNT_ID}</ownerId>
+        <ownerId>{get_account_id()}</ownerId>
     </networkAcl>"""
     return _xml(200, "CreateNetworkAclResponse", inner)
 
@@ -2015,14 +2014,14 @@ def _delete_flow_logs(params):
 def _create_vpc_peering_connection(params):
     vpc_id = _p(params, "VpcId")
     peer_vpc_id = _p(params, "PeerVpcId")
-    peer_owner_id = _p(params, "PeerOwnerId") or ACCOUNT_ID
+    peer_owner_id = _p(params, "PeerOwnerId") or get_account_id()
     peer_region = _p(params, "PeerRegion") or REGION
     if not vpc_id or not peer_vpc_id:
         return _error("MissingParameter", "VpcId and PeerVpcId are required", 400)
     pcx_id = "pcx-" + "".join(random.choices(string.hexdigits[:16], k=17))
     record = {
         "VpcPeeringConnectionId": pcx_id,
-        "RequesterVpcInfo": {"VpcId": vpc_id, "OwnerId": ACCOUNT_ID, "Region": REGION},
+        "RequesterVpcInfo": {"VpcId": vpc_id, "OwnerId": get_account_id(), "Region": REGION},
         "AccepterVpcInfo": {"VpcId": peer_vpc_id, "OwnerId": peer_owner_id, "Region": peer_region},
         "Status": {"Code": "pending-acceptance", "Message": "Pending Acceptance by " + peer_owner_id},
         "ExpirationTime": _now_ts(),
@@ -2031,7 +2030,7 @@ def _create_vpc_peering_connection(params):
     _vpc_peering[pcx_id] = record
     inner = f"""<vpcPeeringConnection>
         <vpcPeeringConnectionId>{pcx_id}</vpcPeeringConnectionId>
-        <requesterVpcInfo><vpcId>{vpc_id}</vpcId><ownerId>{ACCOUNT_ID}</ownerId><region>{REGION}</region></requesterVpcInfo>
+        <requesterVpcInfo><vpcId>{vpc_id}</vpcId><ownerId>{get_account_id()}</ownerId><region>{REGION}</region></requesterVpcInfo>
         <accepterVpcInfo><vpcId>{peer_vpc_id}</vpcId><ownerId>{peer_owner_id}</ownerId><region>{peer_region}</region></accepterVpcInfo>
         <status><code>pending-acceptance</code></status>
         <tagSet/>
@@ -2112,7 +2111,7 @@ def _create_dhcp_options(params):
     record = {
         "DhcpOptionsId": dopt_id,
         "DhcpConfigurations": configs,
-        "OwnerId": ACCOUNT_ID,
+        "OwnerId": get_account_id(),
         "Tags": tags,
     }
     _dhcp_options[dopt_id] = record
@@ -2125,7 +2124,7 @@ def _create_dhcp_options(params):
     inner = f"""<dhcpOptions>
         <dhcpOptionsId>{dopt_id}</dhcpOptionsId>
         <dhcpConfigurationSet>{configs_xml}</dhcpConfigurationSet>
-        <ownerId>{ACCOUNT_ID}</ownerId>
+        <ownerId>{get_account_id()}</ownerId>
         <tagSet/>
     </dhcpOptions>"""
     return _xml(200, "CreateDhcpOptionsResponse", inner)
@@ -2238,26 +2237,25 @@ def _delete_egress_only_igw(params):
 # ---------------------------------------------------------------------------
 
 def reset():
-    _instances.clear()
-    _security_groups.clear()
-    _key_pairs.clear()
-    _vpcs.clear()
-    _subnets.clear()
-    _internet_gateways.clear()
-    _addresses.clear()
-    _tags.clear()
-    _route_tables.clear()
-    _network_interfaces.clear()
-    _vpc_endpoints.clear()
-    _volumes.clear()
-    _snapshots.clear()
-    _nat_gateways.clear()
-    _network_acls.clear()
-    _flow_logs.clear()
-    _vpc_peering.clear()
-    _dhcp_options.clear()
-    _egress_igws.clear()
-    _init_defaults()
+    _instances.clear_all()
+    _security_groups.clear_all()
+    _key_pairs.clear_all()
+    _vpcs.clear_all()
+    _subnets.clear_all()
+    _internet_gateways.clear_all()
+    _addresses.clear_all()
+    _tags.clear_all()
+    _route_tables.clear_all()
+    _network_interfaces.clear_all()
+    _vpc_endpoints.clear_all()
+    _volumes.clear_all()
+    _snapshots.clear_all()
+    _nat_gateways.clear_all()
+    _network_acls.clear_all()
+    _flow_logs.clear_all()
+    _vpc_peering.clear_all()
+    _dhcp_options.clear_all()
+    _egress_igws.clear_all()
 
 
 # ---------------------------------------------------------------------------

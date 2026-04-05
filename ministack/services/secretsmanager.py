@@ -10,25 +10,25 @@ Supports: CreateSecret, GetSecretValue, ListSecrets, DeleteSecret,
 """
 
 import base64
-import copy
-import os
 import json
 import logging
+import os
 import secrets as stdlib_secrets
 import string
 import time
 
+from ministack.core.account_context import get_account_id
 from ministack.core.responses import error_response_json, json_response, new_uuid
+from ministack.core.scoped_state import ScopedStateStore
 
 logger = logging.getLogger("secretsmanager")
 
-ACCOUNT_ID = "000000000000"
 REGION = os.environ.get("MINISTACK_REGION", "us-east-1")
 
-from ministack.core.persistence import load_state, PERSIST_STATE
+from ministack.core.persistence import PERSIST_STATE, load_state
 
-_secrets: dict = {}
-_resource_policies: dict = {}
+_secrets = ScopedStateStore()
+_resource_policies = ScopedStateStore()
 # name -> {
 #   ARN, Name, Description, Tags: [{Key, Value}],
 #   CreatedDate, LastChangedDate, LastAccessedDate,
@@ -42,12 +42,13 @@ _resource_policies: dict = {}
 # ── Persistence ────────────────────────────────────────────
 
 def get_state():
-    return {"secrets": copy.deepcopy(_secrets)}
+    return {"secrets": _secrets.get_all_state(), "resource_policies": _resource_policies.get_all_state()}
 
 
 def restore_state(data):
     if data:
-        _secrets.update(data.get("secrets", {}))
+        _secrets.restore_all_state(data.get("secrets", {}))
+        _resource_policies.restore_all_state(data.get("resource_policies", {}))
 
 
 _restored = load_state("secretsmanager")
@@ -175,7 +176,7 @@ def _create_secret(data):
             f"The operation failed because the secret {name} already exists.", 400,
         )
 
-    arn = f"arn:aws:secretsmanager:{REGION}:{ACCOUNT_ID}:secret:{name}-{new_uuid()[:6]}"
+    arn = f"arn:aws:secretsmanager:{REGION}:{get_account_id()}:secret:{name}-{new_uuid()[:6]}"
     vid = new_uuid()
     now = time.time()
 
@@ -728,5 +729,5 @@ def _validate_resource_policy(data):
 
 
 def reset():
-    _secrets.clear()
-    _resource_policies.clear()
+    _secrets.clear_all()
+    _resource_policies.clear_all()

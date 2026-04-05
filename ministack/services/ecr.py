@@ -10,29 +10,30 @@ import logging
 import os
 import time
 
+from ministack.core.account_context import get_account_id
 from ministack.core.responses import error_response_json, json_response, new_uuid
+from ministack.core.scoped_state import ScopedStateStore
 
 logger = logging.getLogger("ecr")
 
-ACCOUNT_ID = "000000000000"
 REGION = os.environ.get("MINISTACK_REGION", "us-east-1")
 
-_repositories: dict = {}
-_images: dict = {}
-_lifecycle_policies: dict = {}
-_repo_policies: dict = {}
+_repositories = ScopedStateStore()
+_images = ScopedStateStore()
+_lifecycle_policies = ScopedStateStore()
+_repo_policies = ScopedStateStore()
 
 
 def _repo_arn(name):
-    return f"arn:aws:ecr:{REGION}:{ACCOUNT_ID}:repository/{name}"
+    return f"arn:aws:ecr:{REGION}:{get_account_id()}:repository/{name}"
 
 
 def _registry_id():
-    return ACCOUNT_ID
+    return get_account_id()
 
 
 def _repo_uri(name):
-    return f"{ACCOUNT_ID}.dkr.ecr.{REGION}.amazonaws.com/{name}"
+    return f"{get_account_id()}.dkr.ecr.{REGION}.amazonaws.com/{name}"
 
 
 def _image_digest(manifest):
@@ -320,7 +321,7 @@ def _get_authorization_token(data):
         "authorizationData": [{
             "authorizationToken": token,
             "expiresAt": time.time() + 43200,
-            "proxyEndpoint": f"https://{ACCOUNT_ID}.dkr.ecr.{REGION}.amazonaws.com",
+            "proxyEndpoint": f"https://{get_account_id()}.dkr.ecr.{REGION}.amazonaws.com",
         }]
     })
 
@@ -490,7 +491,7 @@ def _get_download_url_for_layer(data):
                                    f"The repository with name '{name}' does not exist", 400)
     layer_digest = data.get("layerDigest", "")
     return json_response({
-        "downloadUrl": f"https://{ACCOUNT_ID}.dkr.ecr.{REGION}.amazonaws.com/v2/{name}/blobs/{layer_digest}",
+        "downloadUrl": f"https://{get_account_id()}.dkr.ecr.{REGION}.amazonaws.com/v2/{name}/blobs/{layer_digest}",
         "layerDigest": layer_digest,
     })
 
@@ -571,7 +572,7 @@ def _repo_shape(repo):
 
 
 def reset():
-    _repositories.clear()
-    _images.clear()
-    _lifecycle_policies.clear()
-    _repo_policies.clear()
+    _repositories.clear_all()
+    _images.clear_all()
+    _lifecycle_policies.clear_all()
+    _repo_policies.clear_all()

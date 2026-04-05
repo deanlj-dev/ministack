@@ -7,15 +7,19 @@ import copy
 import json
 import logging
 
+from ministack.core.account_context import get_account_id
 from ministack.core.responses import new_uuid, now_iso
 
 from .engine import (
-    _evaluate_conditions, _parse_template, _resolve_parameters,
-    _resolve_refs, _NO_VALUE,
+    _NO_VALUE,
+    _evaluate_conditions,
+    _parse_template,
+    _resolve_parameters,
+    _resolve_refs,
 )
+from .helpers import CFN_NS, _error, _esc, _extract_members, _p, _xml
+from .provisioners import REGION
 from .stacks import _add_event, _deploy_stack_async, _diff_resources
-from .provisioners import ACCOUNT_ID, REGION
-from .helpers import _xml, _error, _p, _esc, _extract_members, CFN_NS
 
 logger = logging.getLogger("cloudformation")
 
@@ -35,7 +39,7 @@ def _find_change_set(cs_name, stack_name=""):
 # --- CreateChangeSet ---
 
 def _create_change_set(params):
-    from ministack.services.cloudformation import _stacks, _stack_events, _change_sets
+    from ministack.services.cloudformation import _change_sets, _stack_events, _stacks
     stack_name = _p(params, "StackName")
     cs_name = _p(params, "ChangeSetName")
     cs_type = _p(params, "ChangeSetType", "UPDATE")
@@ -66,7 +70,7 @@ def _create_change_set(params):
 
         # Create a placeholder stack in REVIEW_IN_PROGRESS
         stack_id = (
-            f"arn:aws:cloudformation:{REGION}:{ACCOUNT_ID}:"
+            f"arn:aws:cloudformation:{REGION}:{get_account_id()}:"
             f"stack/{stack_name}/{new_uuid()}"
         )
         stack = {
@@ -112,7 +116,7 @@ def _create_change_set(params):
     changes = _diff_resources(old_template, template)
 
     cs_id = (
-        f"arn:aws:cloudformation:{REGION}:{ACCOUNT_ID}:"
+        f"arn:aws:cloudformation:{REGION}:{get_account_id()}:"
         f"changeSet/{cs_name}/{new_uuid()}"
     )
 
@@ -292,7 +296,7 @@ def _delete_change_set(params):
 # --- ListChangeSets ---
 
 def _list_change_sets(params):
-    from ministack.services.cloudformation import _stacks, _change_sets
+    from ministack.services.cloudformation import _change_sets, _stacks
     stack_name = _p(params, "StackName")
     if not stack_name:
         return _error("ValidationError", "StackName is required")

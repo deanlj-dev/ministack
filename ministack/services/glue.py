@@ -17,33 +17,34 @@ import tempfile
 import threading
 import time
 
+from ministack.core.account_context import get_account_id
 from ministack.core.responses import error_response_json, json_response, new_uuid
+from ministack.core.scoped_state import ScopedStateStore
 
 logger = logging.getLogger("glue")
 
-ACCOUNT_ID = "000000000000"
 REGION = os.environ.get("MINISTACK_REGION", "us-east-1")
 CRAWLER_RUN_SECONDS = int(os.environ.get("GLUE_CRAWLER_RUN_SECONDS", "5"))
 S3_DATA_DIR = os.environ.get("S3_DATA_DIR", "/tmp/ministack-data/s3")
 
-_databases: dict = {}
-_tables: dict = {}       # "db_name/table_name" -> table dict
-_partitions: dict = {}   # "db_name/table_name" -> [partition, ...]
-_partition_indexes: dict = {}  # "db_name/table_name" -> [index, ...]
-_connections: dict = {}
-_crawlers: dict = {}
-_jobs: dict = {}
-_job_runs: dict = {}     # job_name -> [run, ...]
-_tags: dict = {}         # arn -> {key: value, ...}
-_security_configs: dict = {}
-_classifiers: dict = {}
-_triggers: dict = {}     # trigger_name -> trigger dict
-_workflows: dict = {}    # workflow_name -> workflow dict
-_workflow_runs: dict = {} # workflow_name -> [run, ...]
+_databases = ScopedStateStore()
+_tables = ScopedStateStore()       # "db_name/table_name" -> table dict
+_partitions = ScopedStateStore()   # "db_name/table_name" -> [partition, ...]
+_partition_indexes = ScopedStateStore()  # "db_name/table_name" -> [index, ...]
+_connections = ScopedStateStore()
+_crawlers = ScopedStateStore()
+_jobs = ScopedStateStore()
+_job_runs = ScopedStateStore()     # job_name -> [run, ...]
+_tags = ScopedStateStore()         # arn -> {key: value, ...}
+_security_configs = ScopedStateStore()
+_classifiers = ScopedStateStore()
+_triggers = ScopedStateStore()     # trigger_name -> trigger dict
+_workflows = ScopedStateStore()    # workflow_name -> workflow dict
+_workflow_runs = ScopedStateStore() # workflow_name -> [run, ...]
 
 
 def _arn(resource_type, name):
-    return f"arn:aws:glue:{REGION}:{ACCOUNT_ID}:{resource_type}/{name}"
+    return f"arn:aws:glue:{REGION}:{get_account_id()}:{resource_type}/{name}"
 
 
 async def handle_request(method, path, headers, body, query_params):
@@ -156,7 +157,7 @@ def _create_database(data):
         "LocationUri": db_input.get("LocationUri", ""),
         "Parameters": db_input.get("Parameters", {}),
         "CreateTime": time.time(),
-        "CatalogId": ACCOUNT_ID,
+        "CatalogId": get_account_id(),
     }
     return json_response({})
 
@@ -220,7 +221,7 @@ def _create_table(data):
         "TableType": table_input.get("TableType", "EXTERNAL_TABLE"),
         "Parameters": table_input.get("Parameters", {}),
         "IsRegisteredWithLakeFormation": False,
-        "CatalogId": ACCOUNT_ID,
+        "CatalogId": get_account_id(),
     }
     return json_response({})
 
@@ -308,7 +309,7 @@ def _create_partition(data):
         "TableName": table_name,
         "CreationTime": time.time(),
         "LastAccessTime": time.time(),
-        "CatalogId": ACCOUNT_ID,
+        "CatalogId": get_account_id(),
     })
     return json_response({})
 
@@ -361,7 +362,7 @@ def _batch_create_partition(data):
                 "DatabaseName": db_name,
                 "TableName": table_name,
                 "CreationTime": time.time(),
-                "CatalogId": ACCOUNT_ID,
+                "CatalogId": get_account_id(),
             })
     return json_response({"Errors": errors})
 
@@ -1075,17 +1076,17 @@ def _simple_glob_match(pattern, name):
 
 
 def reset():
-    _databases.clear()
-    _tables.clear()
-    _partitions.clear()
-    _partition_indexes.clear()
-    _connections.clear()
-    _crawlers.clear()
-    _jobs.clear()
-    _job_runs.clear()
-    _tags.clear()
-    _security_configs.clear()
-    _classifiers.clear()
-    _triggers.clear()
-    _workflows.clear()
-    _workflow_runs.clear()
+    _databases.clear_all()
+    _tables.clear_all()
+    _partitions.clear_all()
+    _partition_indexes.clear_all()
+    _connections.clear_all()
+    _crawlers.clear_all()
+    _jobs.clear_all()
+    _job_runs.clear_all()
+    _tags.clear_all()
+    _security_configs.clear_all()
+    _classifiers.clear_all()
+    _triggers.clear_all()
+    _workflows.clear_all()
+    _workflow_runs.clear_all()

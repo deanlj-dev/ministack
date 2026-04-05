@@ -31,16 +31,20 @@ import os
 import re
 import threading
 import time
-from urllib.parse import quote as url_quote, unquote as url_unquote, parse_qs as _parse_qs
-from xml.etree.ElementTree import Element, SubElement, tostring, fromstring
+from urllib.parse import parse_qs as _parse_qs
+from urllib.parse import quote as url_quote
+from urllib.parse import unquote as url_unquote
+from xml.etree.ElementTree import Element, SubElement, fromstring, tostring
 
+from ministack.core.account_context import account_context, get_account_id
 from ministack.core.responses import (
-    md5_hash,
-    sha256_hash,
-    now_iso,
-    new_uuid,
     iso_to_rfc7231,
+    md5_hash,
+    new_uuid,
+    now_iso,
+    sha256_hash,
 )
+from ministack.core.scoped_state import ScopedStateStore
 
 logger = logging.getLogger("s3")
 
@@ -50,29 +54,29 @@ XML_DECL = b'<?xml version="1.0" encoding="UTF-8"?>'
 # ---------------------------------------------------------------------------
 # In-memory storage
 # ---------------------------------------------------------------------------
-_buckets: dict = {}
+_buckets = ScopedStateStore()
 
-_bucket_policies: dict = {}
-_bucket_notifications: dict = {}
-_bucket_tags: dict = {}
-_bucket_versioning: dict = {}
-_bucket_encryption: dict = {}
-_bucket_lifecycle: dict = {}
-_bucket_cors: dict = {}
-_bucket_acl: dict = {}
-_bucket_websites: dict = {}
-_bucket_logging_config: dict = {}
-_bucket_accelerate_config: dict = {}
-_bucket_request_payment_config: dict = {}
+_bucket_policies = ScopedStateStore()
+_bucket_notifications = ScopedStateStore()
+_bucket_tags = ScopedStateStore()
+_bucket_versioning = ScopedStateStore()
+_bucket_encryption = ScopedStateStore()
+_bucket_lifecycle = ScopedStateStore()
+_bucket_cors = ScopedStateStore()
+_bucket_acl = ScopedStateStore()
+_bucket_websites = ScopedStateStore()
+_bucket_logging_config = ScopedStateStore()
+_bucket_accelerate_config = ScopedStateStore()
+_bucket_request_payment_config = ScopedStateStore()
 
-_object_tags: dict = {}
+_object_tags = ScopedStateStore()
 
-_bucket_object_lock: dict = {}
-_bucket_replication: dict = {}
-_object_retention: dict = {}
-_object_legal_hold: dict = {}
+_bucket_object_lock = ScopedStateStore()
+_bucket_replication = ScopedStateStore()
+_object_retention = ScopedStateStore()
+_object_legal_hold = ScopedStateStore()
 
-_multipart_uploads: dict = {}
+_multipart_uploads = ScopedStateStore()
 
 DATA_DIR = os.environ.get("S3_DATA_DIR", "/tmp/ministack-data/s3")
 PERSIST = os.environ.get("S3_PERSIST", "0") == "1"
@@ -504,7 +508,7 @@ def _dispatch(
 def _list_buckets():
     root = Element("ListAllMyBucketsResult", xmlns=S3_NS)
     owner = SubElement(root, "Owner")
-    SubElement(owner, "ID").text = "owner-id"
+    SubElement(owner, "ID").text = get_account_id()
     SubElement(owner, "DisplayName").text = "ministack"
     buckets_el = SubElement(root, "Buckets")
     for name, data in sorted(_buckets.items()):
@@ -747,13 +751,14 @@ def _get_bucket_acl(name: str):
     stored = _bucket_acl.get(name)
     if stored:
         return 200, {"Content-Type": "application/xml"}, stored
+    acct_id = get_account_id()
     body = (
         XML_DECL + b"\n"
         b'<AccessControlPolicy xmlns="' + S3_NS.encode() + b'">'
-        b"<Owner><ID>owner-id</ID><DisplayName>ministack</DisplayName></Owner>"
+        b"<Owner><ID>" + acct_id.encode() + b"</ID><DisplayName>ministack</DisplayName></Owner>"
         b"<AccessControlList><Grant>"
         b'<Grantee xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="CanonicalUser">'
-        b"<ID>owner-id</ID><DisplayName>ministack</DisplayName></Grantee>"
+        b"<ID>" + acct_id.encode() + b"</ID><DisplayName>ministack</DisplayName></Grantee>"
         b"<Permission>FULL_CONTROL</Permission>"
         b"</Grant></AccessControlList></AccessControlPolicy>"
     )
@@ -989,7 +994,7 @@ def _list_object_versions(bucket_name: str, query_params: dict):
         SubElement(ver, "Size").text = str(obj["size"])
         SubElement(ver, "StorageClass").text = "STANDARD"
         owner = SubElement(ver, "Owner")
-        SubElement(owner, "ID").text = "owner-id"
+        SubElement(owner, "ID").text = get_account_id()
         SubElement(owner, "DisplayName").text = "ministack"
 
     return 200, {"Content-Type": "application/xml"}, _xml_body(root)
@@ -1188,14 +1193,14 @@ def _fire_s3_event(
                         "bucket": {"name": bucket_name},
                         "object": {"key": key, "size": size, "etag": clean_etag, "sequencer": "0"},
                         "request-id": request_id,
-                        "requester": "000000000000",
+                        "requester": get_account_id(),
                         "source-ip-address": "127.0.0.1",
                         "reason": "PutObject",
                     }),
                     "EventBusName": "default",
                     "Time": event_time,
                     "Resources": [f"arn:aws:s3:::{bucket_name}"],
-                    "Account": "000000000000",
+                    "Account": get_account_id(),
                     "Region": os.environ.get("MINISTACK_REGION", "us-east-1"),
                 }
                 _eb._dispatch_event(eb_event)
@@ -2146,7 +2151,7 @@ def _list_objects_v1(bucket_name: str, query_params: dict):
         SubElement(c, "Size").text = str(obj["size"])
         SubElement(c, "StorageClass").text = "STANDARD"
         owner = SubElement(c, "Owner")
-        SubElement(owner, "ID").text = "owner-id"
+        SubElement(owner, "ID").text = get_account_id()
         SubElement(owner, "DisplayName").text = "ministack"
 
     for cp in sorted(common_prefixes):
@@ -2222,7 +2227,7 @@ def _list_objects_v2(bucket_name: str, query_params: dict):
         SubElement(c, "StorageClass").text = "STANDARD"
         if fetch_owner:
             owner = SubElement(c, "Owner")
-            SubElement(owner, "ID").text = "owner-id"
+            SubElement(owner, "ID").text = get_account_id()
             SubElement(owner, "DisplayName").text = "ministack"
 
     for cp in sorted(common_prefixes):
@@ -2561,10 +2566,10 @@ def _list_multipart_uploads(bucket_name: str, query_params: dict):
         SubElement(u, "Key").text = upload["key"]
         SubElement(u, "UploadId").text = uid
         initiator = SubElement(u, "Initiator")
-        SubElement(initiator, "ID").text = "owner-id"
+        SubElement(initiator, "ID").text = get_account_id()
         SubElement(initiator, "DisplayName").text = "ministack"
         owner = SubElement(u, "Owner")
-        SubElement(owner, "ID").text = "owner-id"
+        SubElement(owner, "ID").text = get_account_id()
         SubElement(owner, "DisplayName").text = "ministack"
         SubElement(u, "StorageClass").text = "STANDARD"
         SubElement(u, "Initiated").text = upload["created"]
@@ -2609,10 +2614,10 @@ def _list_parts(bucket_name: str, key: str, query_params: dict):
     SubElement(root, "UploadId").text = upload_id
 
     initiator = SubElement(root, "Initiator")
-    SubElement(initiator, "ID").text = "owner-id"
+    SubElement(initiator, "ID").text = get_account_id()
     SubElement(initiator, "DisplayName").text = "ministack"
     owner = SubElement(root, "Owner")
-    SubElement(owner, "ID").text = "owner-id"
+    SubElement(owner, "ID").text = get_account_id()
     SubElement(owner, "DisplayName").text = "ministack"
     SubElement(root, "StorageClass").text = "STANDARD"
     SubElement(root, "PartNumberMarker").text = str(part_marker)
@@ -2643,9 +2648,10 @@ def _list_parts(bucket_name: str, key: str, query_params: dict):
 
 def _persist_object(bucket: str, key: str, obj):
     try:
-        fpath = os.path.realpath(os.path.join(DATA_DIR, bucket, key))
+        acct = get_account_id()
+        fpath = os.path.realpath(os.path.join(DATA_DIR, acct, bucket, key))
         if not fpath.startswith(os.path.realpath(DATA_DIR)):
-            logger.warning("S3 persist: path traversal blocked for %s/%s", bucket, key)
+            logger.warning("S3 persist: path traversal blocked for %s/%s/%s", acct, bucket, key)
             return
         os.makedirs(os.path.dirname(fpath), exist_ok=True)
         data = obj["body"] if isinstance(obj, dict) else obj
@@ -2671,45 +2677,54 @@ def _load_persisted_data():
     if not PERSIST or not os.path.isdir(DATA_DIR):
         return
     try:
-        for bucket_name in os.listdir(DATA_DIR):
-            bucket_path = os.path.join(DATA_DIR, bucket_name)
-            if not os.path.isdir(bucket_path):
+        for acct_dir in os.listdir(DATA_DIR):
+            acct_path = os.path.join(DATA_DIR, acct_dir)
+            if not os.path.isdir(acct_path):
                 continue
-            if bucket_name not in _buckets:
-                _buckets[bucket_name] = {
-                    "created": now_iso(),
-                    "objects": {},
-                    "region": None,
-                }
-            bucket = _buckets[bucket_name]
-            for dirpath, _dirnames, filenames in os.walk(bucket_path):
-                for fname in filenames:
-                    if fname.endswith(".meta.json"):
+            # Set account context so ScopedStateStore writes to the right partition
+            token = account_context.set(acct_dir)
+            try:
+                for bucket_name in os.listdir(acct_path):
+                    bucket_path = os.path.join(acct_path, bucket_name)
+                    if not os.path.isdir(bucket_path):
                         continue
-                    abs_path = os.path.join(dirpath, fname)
-                    key = os.path.relpath(abs_path, bucket_path)
-                    meta_path = abs_path + ".meta.json"
-                    with open(abs_path, "rb") as f:
-                        data = f.read()
-                    meta = {}
-                    if os.path.exists(meta_path):
-                        try:
-                            with open(meta_path) as mf:
-                                meta = json.load(mf)
-                        except Exception:
-                            pass
-                    bucket["objects"][key] = {
-                        "body": data,
-                        "content_type": meta.get(
-                            "content_type", "application/octet-stream"
-                        ),
-                        "content_encoding": meta.get("content_encoding"),
-                        "etag": meta.get("etag") or f'"{md5_hash(data)}"',
-                        "last_modified": meta.get("last_modified") or now_iso(),
-                        "size": len(data),
-                        "metadata": meta.get("metadata", {}),
-                        "preserved_headers": meta.get("preserved_headers", {}),
-                    }
+                    if bucket_name not in _buckets:
+                        _buckets[bucket_name] = {
+                            "created": now_iso(),
+                            "objects": {},
+                            "region": None,
+                        }
+                    bucket = _buckets[bucket_name]
+                    for dirpath, _dirnames, filenames in os.walk(bucket_path):
+                        for fname in filenames:
+                            if fname.endswith(".meta.json"):
+                                continue
+                            abs_path = os.path.join(dirpath, fname)
+                            key = os.path.relpath(abs_path, bucket_path)
+                            meta_path = abs_path + ".meta.json"
+                            with open(abs_path, "rb") as f:
+                                data = f.read()
+                            meta = {}
+                            if os.path.exists(meta_path):
+                                try:
+                                    with open(meta_path) as mf:
+                                        meta = json.load(mf)
+                                except Exception:
+                                    pass
+                            bucket["objects"][key] = {
+                                "body": data,
+                                "content_type": meta.get(
+                                    "content_type", "application/octet-stream"
+                                ),
+                                "content_encoding": meta.get("content_encoding"),
+                                "etag": meta.get("etag") or f'"{md5_hash(data)}"',
+                                "last_modified": meta.get("last_modified") or now_iso(),
+                                "size": len(data),
+                                "metadata": meta.get("metadata", {}),
+                                "preserved_headers": meta.get("preserved_headers", {}),
+                            }
+            finally:
+                account_context.reset(token)
         logger.info("Loaded persisted S3 data from %s", DATA_DIR)
     except Exception as e:
         logger.warning("Failed to load persisted S3 data: %s", e)
@@ -2720,35 +2735,22 @@ _load_persisted_data()
 
 def reset():
     """Wipe all in-memory state (used by /_ministack/reset)."""
-    global _buckets, _bucket_policies, _bucket_notifications, _bucket_tags
-    global _bucket_versioning, _bucket_encryption, _bucket_lifecycle, _bucket_cors
-    global _bucket_acl, _bucket_websites, _bucket_logging_config
-    global _bucket_accelerate_config, _bucket_request_payment_config
-    global _object_tags, _multipart_uploads
-    global \
-        _bucket_object_lock, \
-        _bucket_replication, \
-        _object_retention, \
-        _object_legal_hold
-    for d in (
-        _buckets,
-        _bucket_policies,
-        _bucket_notifications,
-        _bucket_tags,
-        _bucket_versioning,
-        _bucket_encryption,
-        _bucket_lifecycle,
-        _bucket_cors,
-        _bucket_acl,
-        _bucket_websites,
-        _bucket_logging_config,
-        _bucket_accelerate_config,
-        _bucket_request_payment_config,
-        _object_tags,
-        _multipart_uploads,
-        _bucket_object_lock,
-        _bucket_replication,
-        _object_retention,
-        _object_legal_hold,
-    ):
-        d.clear()
+    _buckets.clear_all()
+    _bucket_policies.clear_all()
+    _bucket_notifications.clear_all()
+    _bucket_tags.clear_all()
+    _bucket_versioning.clear_all()
+    _bucket_encryption.clear_all()
+    _bucket_lifecycle.clear_all()
+    _bucket_cors.clear_all()
+    _bucket_acl.clear_all()
+    _bucket_websites.clear_all()
+    _bucket_logging_config.clear_all()
+    _bucket_accelerate_config.clear_all()
+    _bucket_request_payment_config.clear_all()
+    _object_tags.clear_all()
+    _multipart_uploads.clear_all()
+    _bucket_object_lock.clear_all()
+    _bucket_replication.clear_all()
+    _object_retention.clear_all()
+    _object_legal_hold.clear_all()

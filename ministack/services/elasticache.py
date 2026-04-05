@@ -25,25 +25,26 @@ import os
 import time
 from urllib.parse import parse_qs
 
+from ministack.core.account_context import get_account_id
 from ministack.core.responses import new_uuid
+from ministack.core.scoped_state import ScopedStateStore
 
 logger = logging.getLogger("elasticache")
 
-ACCOUNT_ID = "000000000000"
 REGION = os.environ.get("MINISTACK_REGION", "us-east-1")
 REDIS_DEFAULT_HOST = os.environ.get("REDIS_HOST", "redis")
 REDIS_DEFAULT_PORT = int(os.environ.get("REDIS_PORT", "6379"))
 BASE_PORT = int(os.environ.get("ELASTICACHE_BASE_PORT", "16379"))
 
-_clusters: dict = {}
-_replication_groups: dict = {}
-_subnet_groups: dict = {}
-_param_groups: dict = {}
-_param_group_params: dict = {}  # group_name -> {param_name -> param_dict}
-_tags: dict = {}  # arn -> [{"Key": ..., "Value": ...}, ...]
-_snapshots: dict = {}
-_users: dict = {}
-_user_groups: dict = {}
+_clusters = ScopedStateStore()
+_replication_groups = ScopedStateStore()
+_subnet_groups = ScopedStateStore()
+_param_groups = ScopedStateStore()
+_param_group_params = ScopedStateStore()  # group_name -> {param_name -> param_dict}
+_tags = ScopedStateStore()  # arn -> [{"Key": ..., "Value": ...}, ...]
+_snapshots = ScopedStateStore()
+_users = ScopedStateStore()
+_user_groups = ScopedStateStore()
 _events: list = []
 _port_counter = [BASE_PORT]
 
@@ -62,23 +63,23 @@ def _get_docker():
 
 
 def _arn_cluster(cluster_id):
-    return f"arn:aws:elasticache:{REGION}:{ACCOUNT_ID}:cluster:{cluster_id}"
+    return f"arn:aws:elasticache:{REGION}:{get_account_id()}:cluster:{cluster_id}"
 
 
 def _arn_replication_group(rg_id):
-    return f"arn:aws:elasticache:{REGION}:{ACCOUNT_ID}:replicationgroup:{rg_id}"
+    return f"arn:aws:elasticache:{REGION}:{get_account_id()}:replicationgroup:{rg_id}"
 
 
 def _arn_subnet_group(name):
-    return f"arn:aws:elasticache:{REGION}:{ACCOUNT_ID}:subnetgroup:{name}"
+    return f"arn:aws:elasticache:{REGION}:{get_account_id()}:subnetgroup:{name}"
 
 
 def _arn_param_group(name):
-    return f"arn:aws:elasticache:{REGION}:{ACCOUNT_ID}:parametergroup:{name}"
+    return f"arn:aws:elasticache:{REGION}:{get_account_id()}:parametergroup:{name}"
 
 
 def _arn_snapshot(name):
-    return f"arn:aws:elasticache:{REGION}:{ACCOUNT_ID}:snapshot:{name}"
+    return f"arn:aws:elasticache:{REGION}:{get_account_id()}:snapshot:{name}"
 
 
 def _record_event(source_id, source_type, message):
@@ -909,11 +910,11 @@ def _describe_events(p):
 # ---- Users (Redis ACL) ----
 
 def _arn_user(user_id):
-    return f"arn:aws:elasticache:{REGION}:{ACCOUNT_ID}:user:{user_id}"
+    return f"arn:aws:elasticache:{REGION}:{get_account_id()}:user:{user_id}"
 
 
 def _arn_user_group(group_id):
-    return f"arn:aws:elasticache:{REGION}:{ACCOUNT_ID}:usergroup:{group_id}"
+    return f"arn:aws:elasticache:{REGION}:{get_account_id()}:usergroup:{group_id}"
 
 
 def _create_user(p):
@@ -1278,11 +1279,13 @@ def reset():
                     c.remove(v=True)
                 except Exception:
                     pass
-    _clusters.clear()
-    _replication_groups.clear()
-    _subnet_groups.clear()
-    _param_groups.clear()
-    _snapshots.clear()
-    _users.clear()
-    _user_groups.clear()
+    _clusters.clear_all()
+    _replication_groups.clear_all()
+    _subnet_groups.clear_all()
+    _param_groups.clear_all()
+    _param_group_params.clear_all()
+    _tags.clear_all()
+    _snapshots.clear_all()
+    _users.clear_all()
+    _user_groups.clear_all()
     _events.clear()

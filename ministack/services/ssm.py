@@ -8,37 +8,37 @@ Supports: PutParameter, GetParameter, GetParameters, GetParametersByPath,
 """
 
 import base64
-import copy
-import os
 import json
 import logging
+import os
 import time
 from datetime import datetime, timezone
 
+from ministack.core.account_context import get_account_id
 from ministack.core.responses import error_response_json, json_response, new_uuid
+from ministack.core.scoped_state import ScopedStateStore
 
 logger = logging.getLogger("ssm")
 
-ACCOUNT_ID = "000000000000"
 REGION = os.environ.get("MINISTACK_REGION", "us-east-1")
 DEFAULT_PAGE_SIZE = 10
 
-from ministack.core.persistence import load_state, PERSIST_STATE
+from ministack.core.persistence import PERSIST_STATE, load_state
 
-_parameters: dict = {}
-_parameter_history: dict = {}
-_tags: dict = {}
+_parameters = ScopedStateStore()
+_parameter_history = ScopedStateStore()
+_tags = ScopedStateStore()
 
 
 # ── Persistence ────────────────────────────────────────────
 
 def get_state():
-    return {"parameters": copy.deepcopy(_parameters)}
+    return {"parameters": _parameters.get_all_state()}
 
 
 def restore_state(data):
     if data:
-        _parameters.update(data.get("parameters", {}))
+        _parameters.restore_all_state(data.get("parameters", {}))
 
 
 _restored = load_state("ssm")
@@ -55,7 +55,7 @@ def _now_epoch() -> float:
 
 
 def _param_arn(name: str) -> str:
-    return f"arn:aws:ssm:{REGION}:{ACCOUNT_ID}:parameter{name}"
+    return f"arn:aws:ssm:{REGION}:{get_account_id()}:parameter{name}"
 
 
 def _encode_next_token(index: int) -> str:
@@ -153,7 +153,7 @@ def _put_parameter(data):
         "KeyId": key_id,
         "Version": version,
         "LastModifiedDate": now,
-        "LastModifiedUser": f"arn:aws:iam::{ACCOUNT_ID}:root",
+        "LastModifiedUser": f"arn:aws:iam::{get_account_id()}:root",
         "Description": record["Description"],
         "AllowedPattern": record["AllowedPattern"],
         "Tier": record["Tier"],
@@ -296,7 +296,7 @@ def _describe_parameters(data):
             "Type": param["Type"],
             "Version": param["Version"],
             "LastModifiedDate": param["LastModifiedDate"],
-            "LastModifiedUser": f"arn:aws:iam::{ACCOUNT_ID}:root",
+            "LastModifiedUser": f"arn:aws:iam::{get_account_id()}:root",
             "ARN": param["ARN"],
             "DataType": param["DataType"],
             "Description": param.get("Description", ""),
@@ -370,7 +370,7 @@ def _get_parameter_history(data):
             "Type": entry["Type"],
             "Version": entry["Version"],
             "LastModifiedDate": entry["LastModifiedDate"],
-            "LastModifiedUser": entry.get("LastModifiedUser", f"arn:aws:iam::{ACCOUNT_ID}:root"),
+            "LastModifiedUser": entry.get("LastModifiedUser", f"arn:aws:iam::{get_account_id()}:root"),
             "Description": entry.get("Description", ""),
             "DataType": entry.get("DataType", "text"),
             "Tier": entry.get("Tier", "Standard"),
@@ -508,6 +508,6 @@ def _param_out(param, with_decryption=False):
 
 
 def reset():
-    _parameters.clear()
-    _parameter_history.clear()
-    _tags.clear()
+    _parameters.clear_all()
+    _parameter_history.clear_all()
+    _tags.clear_all()

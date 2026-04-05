@@ -76,7 +76,9 @@ import time
 import urllib.error
 import urllib.request
 
+from ministack.core.account_context import get_account_id
 from ministack.core.responses import new_uuid
+from ministack.core.scoped_state import ScopedStateStore
 
 
 def _now_unix():
@@ -87,22 +89,21 @@ def _now_unix():
 
 logger = logging.getLogger("apigateway_v1")
 
-ACCOUNT_ID = "000000000000"
 REGION = os.environ.get("MINISTACK_REGION", "us-east-1")
 
 # ---- Module-level state ----
-_rest_apis: dict = {}           # rest_api_id -> RestApi
-_resources: dict = {}           # rest_api_id -> {resource_id -> Resource}
-_stages_v1: dict = {}           # rest_api_id -> {stage_name -> Stage}
-_deployments_v1: dict = {}      # rest_api_id -> {deployment_id -> Deployment}
-_authorizers_v1: dict = {}      # rest_api_id -> {authorizer_id -> Authorizer}
-_models: dict = {}              # rest_api_id -> {model_id -> Model}
-_api_keys: dict = {}            # key_id -> ApiKey
-_usage_plans: dict = {}         # plan_id -> UsagePlan
-_usage_plan_keys: dict = {}     # plan_id -> {key_id -> UsagePlanKey}
-_domain_names: dict = {}        # domain_name -> DomainName
-_base_path_mappings: dict = {}  # domain_name -> {base_path -> BasePathMapping}
-_v1_tags: dict = {}             # resource_arn -> {key -> value}
+_rest_apis = ScopedStateStore()           # rest_api_id -> RestApi
+_resources = ScopedStateStore()           # rest_api_id -> {resource_id -> Resource}
+_stages_v1 = ScopedStateStore()           # rest_api_id -> {stage_name -> Stage}
+_deployments_v1 = ScopedStateStore()      # rest_api_id -> {deployment_id -> Deployment}
+_authorizers_v1 = ScopedStateStore()      # rest_api_id -> {authorizer_id -> Authorizer}
+_models = ScopedStateStore()              # rest_api_id -> {model_id -> Model}
+_api_keys = ScopedStateStore()            # key_id -> ApiKey
+_usage_plans = ScopedStateStore()         # plan_id -> UsagePlan
+_usage_plan_keys = ScopedStateStore()     # plan_id -> {key_id -> UsagePlanKey}
+_domain_names = ScopedStateStore()        # domain_name -> DomainName
+_base_path_mappings = ScopedStateStore()  # domain_name -> {base_path -> BasePathMapping}
+_v1_tags = ScopedStateStore()             # resource_arn -> {key -> value}
 
 
 # ---- Helpers ----
@@ -250,51 +251,51 @@ async def _call_lambda(func_name, event):
 def get_state():
     """Return full module state for persistence."""
     return {
-        "rest_apis": _rest_apis,
-        "resources": _resources,
-        "stages_v1": _stages_v1,
-        "deployments_v1": _deployments_v1,
-        "authorizers_v1": _authorizers_v1,
-        "models": _models,
-        "api_keys": _api_keys,
-        "usage_plans": _usage_plans,
-        "usage_plan_keys": _usage_plan_keys,
-        "domain_names": _domain_names,
-        "base_path_mappings": _base_path_mappings,
-        "v1_tags": _v1_tags,
+        "rest_apis": _rest_apis.get_all_state(),
+        "resources": _resources.get_all_state(),
+        "stages_v1": _stages_v1.get_all_state(),
+        "deployments_v1": _deployments_v1.get_all_state(),
+        "authorizers_v1": _authorizers_v1.get_all_state(),
+        "models": _models.get_all_state(),
+        "api_keys": _api_keys.get_all_state(),
+        "usage_plans": _usage_plans.get_all_state(),
+        "usage_plan_keys": _usage_plan_keys.get_all_state(),
+        "domain_names": _domain_names.get_all_state(),
+        "base_path_mappings": _base_path_mappings.get_all_state(),
+        "v1_tags": _v1_tags.get_all_state(),
     }
 
 
 def load_persisted_state(data):
     """Restore module state from a previously persisted snapshot."""
-    _rest_apis.update(data.get("rest_apis", {}))
-    _resources.update(data.get("resources", {}))
-    _stages_v1.update(data.get("stages_v1", {}))
-    _deployments_v1.update(data.get("deployments_v1", {}))
-    _authorizers_v1.update(data.get("authorizers_v1", {}))
-    _models.update(data.get("models", {}))
-    _api_keys.update(data.get("api_keys", {}))
-    _usage_plans.update(data.get("usage_plans", {}))
-    _usage_plan_keys.update(data.get("usage_plan_keys", {}))
-    _domain_names.update(data.get("domain_names", {}))
-    _base_path_mappings.update(data.get("base_path_mappings", {}))
-    _v1_tags.update(data.get("v1_tags", {}))
+    _rest_apis.restore_all_state(data.get("rest_apis", {}))
+    _resources.restore_all_state(data.get("resources", {}))
+    _stages_v1.restore_all_state(data.get("stages_v1", {}))
+    _deployments_v1.restore_all_state(data.get("deployments_v1", {}))
+    _authorizers_v1.restore_all_state(data.get("authorizers_v1", {}))
+    _models.restore_all_state(data.get("models", {}))
+    _api_keys.restore_all_state(data.get("api_keys", {}))
+    _usage_plans.restore_all_state(data.get("usage_plans", {}))
+    _usage_plan_keys.restore_all_state(data.get("usage_plan_keys", {}))
+    _domain_names.restore_all_state(data.get("domain_names", {}))
+    _base_path_mappings.restore_all_state(data.get("base_path_mappings", {}))
+    _v1_tags.restore_all_state(data.get("v1_tags", {}))
 
 
 def reset():
     """Clear all module state."""
-    _rest_apis.clear()
-    _resources.clear()
-    _stages_v1.clear()
-    _deployments_v1.clear()
-    _authorizers_v1.clear()
-    _models.clear()
-    _api_keys.clear()
-    _usage_plans.clear()
-    _usage_plan_keys.clear()
-    _domain_names.clear()
-    _base_path_mappings.clear()
-    _v1_tags.clear()
+    _rest_apis.clear_all()
+    _resources.clear_all()
+    _stages_v1.clear_all()
+    _deployments_v1.clear_all()
+    _authorizers_v1.clear_all()
+    _models.clear_all()
+    _api_keys.clear_all()
+    _usage_plans.clear_all()
+    _usage_plan_keys.clear_all()
+    _domain_names.clear_all()
+    _base_path_mappings.clear_all()
+    _v1_tags.clear_all()
 
 
 # ---- Control plane router ----
@@ -636,7 +637,7 @@ async def _invoke_lambda_proxy_v1(integration, api_id, stage_name, stage, resour
         "pathParameters": path_params or None,
         "stageVariables": stage.get("variables") or None,
         "requestContext": {
-            "accountId": ACCOUNT_ID,
+            "accountId": get_account_id(),
             "resourceId": resource["id"],
             "stage": stage_name,
             "requestId": request_id,

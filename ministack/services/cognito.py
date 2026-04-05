@@ -43,9 +43,9 @@ Wire protocol:
 """
 
 import base64
-import os
 import json
 import logging
+import os
 import re
 import secrets
 import string
@@ -53,18 +53,19 @@ import time
 from datetime import datetime, timezone
 from urllib.parse import parse_qs
 
+from ministack.core.account_context import get_account_id
 from ministack.core.responses import error_response_json, json_response, new_uuid
+from ministack.core.scoped_state import ScopedStateStore
 
 logger = logging.getLogger("cognito")
 
-ACCOUNT_ID = "000000000000"
 REGION = os.environ.get("MINISTACK_REGION", "us-east-1")
 
 # ---------------------------------------------------------------------------
 # In-memory state — User Pools (cognito-idp)
 # ---------------------------------------------------------------------------
 
-_user_pools: dict = {}
+_user_pools = ScopedStateStore()
 # pool_id -> {
 #   Id, Name, Arn, CreationDate, LastModifiedDate, Status,
 #   Policies, Schema, AutoVerifiedAttributes, UsernameAttributes,
@@ -76,13 +77,13 @@ _user_pools: dict = {}
 #   _groups:  {group_name -> group_dict},
 # }
 
-_pool_domain_map: dict = {}   # domain -> pool_id
+_pool_domain_map = ScopedStateStore()   # domain -> pool_id
 
 # ---------------------------------------------------------------------------
 # In-memory state — Identity Pools (cognito-identity)
 # ---------------------------------------------------------------------------
 
-_identity_pools: dict = {}
+_identity_pools = ScopedStateStore()
 # identity_pool_id -> {
 #   IdentityPoolId, IdentityPoolName, AllowUnauthenticatedIdentities,
 #   SupportedLoginProviders, DeveloperProviderName,
@@ -92,7 +93,7 @@ _identity_pools: dict = {}
 #   _identities: {identity_id -> identity_dict},
 # }
 
-_identity_tags: dict = {}   # identity_pool_id -> {key: value}
+_identity_tags = ScopedStateStore()   # identity_pool_id -> {key: value}
 
 
 # ---------------------------------------------------------------------------
@@ -104,7 +105,7 @@ def _now_epoch() -> float:
 
 
 def _pool_arn(pool_id: str) -> str:
-    return f"arn:aws:cognito-idp:{REGION}:{ACCOUNT_ID}:userpool/{pool_id}"
+    return f"arn:aws:cognito-idp:{REGION}:{get_account_id()}:userpool/{pool_id}"
 
 
 def _pool_id() -> str:
@@ -1455,7 +1456,7 @@ def _describe_user_pool_domain(data):
     return json_response({
         "DomainDescription": {
             "UserPoolId": pid,
-            "AWSAccountId": ACCOUNT_ID,
+            "AWSAccountId": get_account_id(),
             "Domain": domain,
             "S3Bucket": "",
             "CloudFrontDistribution": f"{domain}.auth.{REGION}.amazoncognito.com",
@@ -1909,7 +1910,7 @@ def _apply_user_filter(users: list, filter_str: str) -> list:
 # ===========================================================================
 
 def reset():
-    _user_pools.clear()
-    _pool_domain_map.clear()
-    _identity_pools.clear()
-    _identity_tags.clear()
+    _user_pools.clear_all()
+    _pool_domain_map.clear_all()
+    _identity_pools.clear_all()
+    _identity_tags.clear_all()

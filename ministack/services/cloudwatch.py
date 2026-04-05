@@ -11,28 +11,29 @@ Operations: PutMetricData, GetMetricStatistics, GetMetricData, ListMetrics,
 """
 
 import json
-import os
 import logging
+import os
 import re
 import time
 from collections import defaultdict
 from datetime import datetime, timezone
 from urllib.parse import parse_qs
 
+from ministack.core.account_context import get_account_id
 from ministack.core.responses import new_uuid
+from ministack.core.scoped_state import ScopedStateStore
 
 logger = logging.getLogger("cloudwatch")
 
-ACCOUNT_ID = "000000000000"
 REGION = os.environ.get("MINISTACK_REGION", "us-east-1")
 TWO_WEEKS_SECONDS = 14 * 24 * 3600
 
-_metrics: dict = defaultdict(list)
-_alarms: dict = {}
-_composite_alarms: dict = {}
+_metrics = ScopedStateStore()
+_alarms = ScopedStateStore()
+_composite_alarms = ScopedStateStore()
 _alarm_history: list = []
-_resource_tags: dict = {}
-_dashboards: dict = {}  # dashboard_name -> {DashboardName, DashboardBody, LastModified}
+_resource_tags = ScopedStateStore()
+_dashboards = ScopedStateStore()  # dashboard_name -> {DashboardName, DashboardBody, LastModified}
 
 
 # ---------------------------------------------------------------------------
@@ -287,7 +288,7 @@ def _put_metric_data(params, cbor_data, is_cbor, is_json=False):
                 counts = md.get("Counts", [1.0] * len(values))
                 for v, c in zip(values, counts):
                     for _ in range(int(c)):
-                        _metrics[(namespace, mn, _dims_key(dims))].append(
+                        _metrics.setdefault((namespace, mn, _dims_key(dims)), []).append(
                             {
                                 "Timestamp": _parse_ts(md.get("Timestamp"))
                                 or time.time(),
@@ -298,7 +299,7 @@ def _put_metric_data(params, cbor_data, is_cbor, is_json=False):
                         )
             elif "StatisticValues" in md:
                 sv = md["StatisticValues"]
-                _metrics[(namespace, mn, _dims_key(dims))].append(
+                _metrics.setdefault((namespace, mn, _dims_key(dims)), []).append(
                     {
                         "Timestamp": _parse_ts(md.get("Timestamp")) or time.time(),
                         "Value": sv.get("Sum", 0) / max(sv.get("SampleCount", 1), 1),
@@ -308,7 +309,7 @@ def _put_metric_data(params, cbor_data, is_cbor, is_json=False):
                     }
                 )
             else:
-                _metrics[(namespace, mn, _dims_key(dims))].append(
+                _metrics.setdefault((namespace, mn, _dims_key(dims)), []).append(
                     {
                         "Timestamp": _parse_ts(md.get("Timestamp")) or time.time(),
                         "Value": float(md.get("Value", 0)),
@@ -332,7 +333,7 @@ def _put_metric_data(params, cbor_data, is_cbor, is_json=False):
                     _p(params, f"MetricData.member.{i}.Dimensions.member.{j}.Name")
                 ] = _p(params, f"MetricData.member.{i}.Dimensions.member.{j}.Value")
                 j += 1
-            _metrics[(namespace, mn, _dims_key(dims))].append(
+            _metrics.setdefault((namespace, mn, _dims_key(dims)), []).append(
                 {
                     "Timestamp": ts,
                     "Value": value,
@@ -648,7 +649,7 @@ def _put_metric_alarm(params, cbor_data, is_cbor, is_json=False):
         name = cbor_data.get("AlarmName", "")
         alarm = {
             "AlarmName": name,
-            "AlarmArn": f"arn:aws:cloudwatch:{REGION}:{ACCOUNT_ID}:alarm:{name}",
+            "AlarmArn": f"arn:aws:cloudwatch:{REGION}:{get_account_id()}:alarm:{name}",
             "AlarmDescription": cbor_data.get("AlarmDescription", ""),
             "MetricName": cbor_data.get("MetricName"),
             "Namespace": cbor_data.get("Namespace"),
@@ -702,7 +703,7 @@ def _put_metric_alarm(params, cbor_data, is_cbor, is_json=False):
             oi += 1
         alarm = {
             "AlarmName": name,
-            "AlarmArn": f"arn:aws:cloudwatch:{REGION}:{ACCOUNT_ID}:alarm:{name}",
+            "AlarmArn": f"arn:aws:cloudwatch:{REGION}:{get_account_id()}:alarm:{name}",
             "AlarmDescription": _p(params, "AlarmDescription"),
             "MetricName": _p(params, "MetricName"),
             "Namespace": _p(params, "Namespace"),
@@ -786,7 +787,7 @@ def _put_composite_alarm(params, cbor_data, is_cbor, is_json=False):
 
     _composite_alarms[name] = {
         "AlarmName": name,
-        "AlarmArn": f"arn:aws:cloudwatch:{REGION}:{ACCOUNT_ID}:alarm:{name}",
+        "AlarmArn": f"arn:aws:cloudwatch:{REGION}:{get_account_id()}:alarm:{name}",
         "AlarmDescription": desc,
         "AlarmRule": alarm_rule,
         "StateValue": "INSUFFICIENT_DATA",
@@ -999,7 +1000,7 @@ def _delete_alarms(params, cbor_data, is_cbor, is_json=False):
     for n in names:
         _alarms.pop(n, None)
         _composite_alarms.pop(n, None)
-        _resource_tags.pop(f"arn:aws:cloudwatch:{REGION}:{ACCOUNT_ID}:alarm:{n}", None)
+        _resource_tags.pop(f"arn:aws:cloudwatch:{REGION}:{get_account_id()}:alarm:{n}", None)
 
     if is_cbor:
         return _cbor_ok({})
@@ -1195,7 +1196,7 @@ def _put_dashboard(params, cbor_data, is_cbor, is_json=False):
     _dashboards[name] = {
         "DashboardName": name,
         "DashboardBody": body,
-        "DashboardArn": f"arn:aws:cloudwatch::{ACCOUNT_ID}:dashboard/{name}",
+        "DashboardArn": f"arn:aws:cloudwatch::{get_account_id()}:dashboard/{name}",
         "LastModified": time.time(),
         "Size": len(body),
     }
@@ -1383,7 +1384,9 @@ def _error(code, message, status, use_json=False):
 
 
 def reset():
-    _alarms.clear()
-    _composite_alarms.clear()
+    _metrics.clear_all()
+    _alarms.clear_all()
+    _composite_alarms.clear_all()
     _alarm_history.clear()
-    _resource_tags.clear()
+    _resource_tags.clear_all()
+    _dashboards.clear_all()

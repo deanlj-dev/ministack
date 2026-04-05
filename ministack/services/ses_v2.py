@@ -13,16 +13,17 @@ import logging
 import os
 import re
 
+from ministack.core.account_context import get_account_id
 from ministack.core.responses import json_response, new_uuid, now_iso
+from ministack.core.scoped_state import ScopedStateStore
 
 logger = logging.getLogger("ses-v2")
 
-ACCOUNT_ID = "000000000000"
 REGION = os.environ.get("MINISTACK_REGION", "us-east-1")
 
-_identities: dict = {}        # identity -> dict
-_config_sets: dict = {}       # name -> dict
-_ses_tags: dict = {}          # resource_arn -> [tags]
+_identities = ScopedStateStore()        # identity -> dict
+_config_sets = ScopedStateStore()       # name -> dict
+_ses_tags = ScopedStateStore()          # resource_arn -> [tags]
 
 
 def _json_err(code, message, status=400):
@@ -157,6 +158,6 @@ async def handle_request(method, path, headers, body, query_params):
 
 
 def reset():
-    _identities.clear()
-    _config_sets.clear()
-    _ses_tags.clear()
+    _identities.clear_all()
+    _config_sets.clear_all()
+    _ses_tags.clear_all()

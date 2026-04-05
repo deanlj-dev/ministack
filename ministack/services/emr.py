@@ -21,19 +21,20 @@ import random
 import string
 import time
 
+from ministack.core.account_context import get_account_id
 from ministack.core.responses import error_response_json, json_response, new_uuid
+from ministack.core.scoped_state import ScopedStateStore
 
 logger = logging.getLogger("emr")
 
-ACCOUNT_ID = os.environ.get("MINISTACK_ACCOUNT_ID", "000000000000")
 REGION = os.environ.get("MINISTACK_REGION", "us-east-1")
 
 # ---------------------------------------------------------------------------
 # State
 # ---------------------------------------------------------------------------
 
-_clusters: dict = {}   # cluster_id -> cluster record
-_steps: dict = {}      # cluster_id -> [step records]
+_clusters = ScopedStateStore()   # cluster_id -> cluster record
+_steps = ScopedStateStore()      # cluster_id -> [step records]
 _block_public_access: dict = {
     "BlockPublicSecurityGroupRules": False,
     "PermittedPublicSecurityGroupRuleRanges": [],
@@ -72,7 +73,7 @@ def _run_job_flow(data):
         return error_response_json("ValidationException", "Name is required", 400)
 
     cluster_id = _cluster_id()
-    arn = f"arn:aws:elasticmapreduce:{REGION}:{ACCOUNT_ID}:cluster/{cluster_id}"
+    arn = f"arn:aws:elasticmapreduce:{REGION}:{get_account_id()}:cluster/{cluster_id}"
     instances = data.get("Instances", {})
     keep_alive = instances.get("KeepJobFlowAliveWhenNoSteps", False)
     tags = data.get("Tags", [])
@@ -507,7 +508,7 @@ def _get_block_public_access_configuration(data):
         "BlockPublicAccessConfiguration": _block_public_access,
         "BlockPublicAccessConfigurationMetadata": {
             "CreationDateTime": _now_iso(),
-            "CreatedByArn": f"arn:aws:iam::{ACCOUNT_ID}:root",
+            "CreatedByArn": f"arn:aws:iam::{get_account_id()}:root",
         },
     })
 
@@ -573,7 +574,7 @@ async def handle_request(method, path, headers, body, query_params):
 # ---------------------------------------------------------------------------
 
 def reset():
-    _clusters.clear()
-    _steps.clear()
+    _clusters.clear_all()
+    _steps.clear_all()
     _block_public_access["BlockPublicSecurityGroupRules"] = False
     _block_public_access["PermittedPublicSecurityGroupRuleRanges"] = []

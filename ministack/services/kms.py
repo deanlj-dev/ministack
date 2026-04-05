@@ -13,7 +13,9 @@ import logging
 import os
 import time
 
+from ministack.core.account_context import get_account_id
 from ministack.core.responses import error_response_json, json_response, new_uuid
+from ministack.core.scoped_state import ScopedStateStore
 
 logger = logging.getLogger("kms")
 
@@ -31,20 +33,12 @@ except ImportError:
         "Install with: pip install cryptography"
     )
 
-ACCOUNT_ID = "000000000000"
 REGION = os.environ.get("MINISTACK_REGION", "us-east-1")
 
-from ministack.core.persistence import load_state, PERSIST_STATE
+from ministack.core.persistence import PERSIST_STATE, load_state
 
-_keys: dict = {}
-# key_id -> {
-#     KeyId, Arn, KeyState, KeyUsage, KeySpec, Description,
-#     CreationDate, Enabled, Origin,
-#     _private_key (rsa private key object, RSA only),
-#     _public_key_der (bytes, RSA only),
-#     _symmetric_key (bytes, SYMMETRIC_DEFAULT only),
-# }
-_aliases: dict = {}  # alias_name -> key_id (e.g. "alias/my-key" -> "uuid")
+_keys = ScopedStateStore()
+_aliases = ScopedStateStore()
 
 
 # ── Persistence ────────────────────────────────────────────
@@ -52,28 +46,32 @@ _aliases: dict = {}  # alias_name -> key_id (e.g. "alias/my-key" -> "uuid")
 def get_state():
     """Return JSON-serializable state. Symmetric keys are base64-encoded;
     RSA private keys are stripped (not serializable)."""
+    all_keys = _keys.get_all_state()
     serializable_keys = {}
-    for kid, rec in _keys.items():
-        entry = {k: v for k, v in rec.items()
-                 if k not in ("_private_key", "_public_key_der", "_symmetric_key")}
-        if "_symmetric_key" in rec:
-            entry["_symmetric_key_b64"] = base64.b64encode(rec["_symmetric_key"]).decode()
-        if "_public_key_der" in rec:
-            entry["_public_key_der_b64"] = base64.b64encode(rec["_public_key_der"]).decode()
-        # RSA private keys are skipped — not JSON-serializable
-        serializable_keys[kid] = entry
-    return {"keys": serializable_keys, "aliases": _aliases}
+    for acct_id, keys_dict in all_keys.items():
+        serializable_keys[acct_id] = {}
+        for kid, rec in keys_dict.items():
+            entry = {k: v for k, v in rec.items()
+                     if k not in ("_private_key", "_public_key_der", "_symmetric_key")}
+            if "_symmetric_key" in rec:
+                entry["_symmetric_key_b64"] = base64.b64encode(rec["_symmetric_key"]).decode()
+            if "_public_key_der" in rec:
+                entry["_public_key_der_b64"] = base64.b64encode(rec["_public_key_der"]).decode()
+            serializable_keys[acct_id][kid] = entry
+    return {"keys": serializable_keys, "aliases": _aliases.get_all_state()}
 
 
 def restore_state(data):
     if data:
-        for kid, entry in data.get("keys", {}).items():
-            if "_symmetric_key_b64" in entry:
-                entry["_symmetric_key"] = base64.b64decode(entry.pop("_symmetric_key_b64"))
-            if "_public_key_der_b64" in entry:
-                entry["_public_key_der"] = base64.b64decode(entry.pop("_public_key_der_b64"))
-            _keys[kid] = entry
-        _aliases.update(data.get("aliases", {}))
+        keys_data = data.get("keys", {})
+        for acct_id, keys_dict in keys_data.items():
+            for kid, entry in keys_dict.items():
+                if "_symmetric_key_b64" in entry:
+                    entry["_symmetric_key"] = base64.b64decode(entry.pop("_symmetric_key_b64"))
+                if "_public_key_der_b64" in entry:
+                    entry["_public_key_der"] = base64.b64decode(entry.pop("_public_key_der_b64"))
+        _keys.restore_all_state(keys_data)
+        _aliases.restore_all_state(data.get("aliases", {}))
 
 
 _restored = load_state("kms")
@@ -82,7 +80,7 @@ if _restored:
 
 
 def _arn(key_id):
-    return f"arn:aws:kms:{REGION}:{ACCOUNT_ID}:key/{key_id}"
+    return f"arn:aws:kms:{REGION}:{get_account_id()}:key/{key_id}"
 
 
 def _key_metadata(rec):
@@ -623,7 +621,7 @@ def _list_aliases(data):
                 continue
         items.append({
             "AliasName": alias_name,
-            "AliasArn": f"arn:aws:kms:{REGION}:{ACCOUNT_ID}:{alias_name}",
+            "AliasArn": f"arn:aws:kms:{REGION}:{get_account_id()}:{alias_name}",
             "TargetKeyId": target_id,
         })
     return json_response({"Aliases": items, "Truncated": False})
@@ -679,5 +677,5 @@ async def handle_request(method, path, headers, body, query_params):
 
 
 def reset():
-    _keys.clear()
-    _aliases.clear()
+    _keys.clear_all()
+    _aliases.clear_all()

@@ -15,43 +15,44 @@ in-memory (accessible for testing via PutRecord/PutRecordBatch round-trip).
 """
 
 import asyncio
-import os
 import base64
 import json
 import logging
+import os
 import threading
 import time
 
+from ministack.core.account_context import get_account_id
 from ministack.core.responses import (
     error_response_json,
     json_response,
     new_uuid,
     now_epoch,
 )
+from ministack.core.scoped_state import ScopedStateStore
 
 logger = logging.getLogger("firehose")
 
-ACCOUNT_ID = "000000000000"
 REGION = os.environ.get("MINISTACK_REGION", "us-east-1")
 
 # ─── in-memory state ──────────────────────────────────────────────────────────
 
-_streams: dict = {}          # name -> stream descriptor
+_streams = ScopedStateStore()          # name -> stream descriptor
 _lock = threading.Lock()
 _dest_counter = 0
 
 
 def reset():
-    global _streams, _dest_counter
+    global _dest_counter
     with _lock:
-        _streams = {}
+        _streams.clear_all()
         _dest_counter = 0
 
 
 # ─── helpers ─────────────────────────────────────────────────────────────────
 
 def _stream_arn(name: str) -> str:
-    return f"arn:aws:firehose:{REGION}:{ACCOUNT_ID}:deliverystream/{name}"
+    return f"arn:aws:firehose:{REGION}:{get_account_id()}:deliverystream/{name}"
 
 
 def _next_dest_id() -> str:
@@ -63,7 +64,7 @@ def _next_dest_id() -> str:
 def _not_found(name: str):
     return error_response_json(
         "ResourceNotFoundException",
-        f"Firehose {name} under account {ACCOUNT_ID} not found.",
+        f"Firehose {name} under account {get_account_id()} not found.",
         400,
     )
 

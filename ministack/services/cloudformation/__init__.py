@@ -13,28 +13,29 @@ import logging
 import os
 from urllib.parse import parse_qs
 
+from ministack.core.account_context import get_account_id
+from ministack.core.scoped_state import ScopedStateStore
+
 logger = logging.getLogger("cloudformation")
 
-ACCOUNT_ID = "000000000000"
 REGION = os.environ.get("MINISTACK_REGION", "us-east-1")
 
 # In-memory state (shared across all submodules)
-_stacks: dict = {}          # stack_name -> stack dict
-_stack_events: dict = {}    # stack_id -> [event list]
-_exports: dict = {}         # export_name -> {StackId, Name, Value}
-_change_sets: dict = {}     # cs_id -> change set dict
+_stacks = ScopedStateStore()          # stack_name -> stack dict
+_stack_events = ScopedStateStore()    # stack_id -> [event list]
+_exports = ScopedStateStore()         # export_name -> {StackId, Name, Value}
+_change_sets = ScopedStateStore()     # cs_id -> change set dict
 
 # Re-exports for compatibility
 from .engine import (  # noqa: E402
+    _NO_VALUE,
+    _evaluate_conditions,
+    _extract_deps,
     _parse_template,
     _resolve_parameters,
-    _evaluate_conditions,
     _resolve_refs,
-    _extract_deps,
     _topological_sort,
-    _NO_VALUE,
 )
-
 from .helpers import _p  # noqa: E402
 
 
@@ -55,10 +56,10 @@ async def handle_request(method: str, path: str, headers: dict,
 
 
 def reset():
-    _stacks.clear()
-    _stack_events.clear()
-    _exports.clear()
-    _change_sets.clear()
+    _stacks.clear_all()
+    _stack_events.clear_all()
+    _exports.clear_all()
+    _change_sets.clear_all()
 
 
 # Must be last — handlers imports from this module

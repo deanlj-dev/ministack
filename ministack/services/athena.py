@@ -20,11 +20,12 @@ import re
 import threading
 import time
 
+from ministack.core.account_context import get_account_id
 from ministack.core.responses import error_response_json, json_response, new_uuid
+from ministack.core.scoped_state import ScopedStateStore
 
 logger = logging.getLogger("athena")
 
-ACCOUNT_ID = "000000000000"
 REGION = os.environ.get("MINISTACK_REGION", "us-east-1")
 S3_DATA_DIR = os.environ.get("S3_DATA_DIR", "/tmp/ministack-data/s3")
 ATHENA_ENGINE = os.environ.get("ATHENA_ENGINE", "auto")  # "auto" | "duckdb" | "mock"
@@ -40,7 +41,7 @@ def get_athena_engine():
     return engine
 
 
-_executions: dict = {}
+_executions = ScopedStateStore()
 _workgroups: dict = {
     "primary": {
         "Name": "primary",
@@ -52,7 +53,7 @@ _workgroups: dict = {
         },
     }
 }
-_named_queries: dict = {}
+_named_queries = ScopedStateStore()
 _data_catalogs: dict = {
     "AwsDataCatalog": {
         "Name": "AwsDataCatalog",
@@ -61,8 +62,8 @@ _data_catalogs: dict = {
         "Parameters": {},
     }
 }
-_prepared_statements: dict = {}  # "workgroup/name" -> statement dict
-_tags: dict = {}  # arn -> {key: value, ...}
+_prepared_statements = ScopedStateStore()  # "workgroup/name" -> statement dict
+_tags = ScopedStateStore()  # arn -> {key: value, ...}
 
 try:
     import duckdb
@@ -99,11 +100,11 @@ _DUCKDB_TYPE_MAP = {
 
 
 def _arn_workgroup(name):
-    return f"arn:aws:athena:{REGION}:{ACCOUNT_ID}:workgroup/{name}"
+    return f"arn:aws:athena:{REGION}:{get_account_id()}:workgroup/{name}"
 
 
 def _arn_datacatalog(name):
-    return f"arn:aws:athena:{REGION}:{ACCOUNT_ID}:datacatalog/{name}"
+    return f"arn:aws:athena:{REGION}:{get_account_id()}:datacatalog/{name}"
 
 
 async def handle_request(method, path, headers, body, query_params):
@@ -855,9 +856,10 @@ def _execution_out(ex):
 
 def reset():
     global _workgroups, _data_catalogs
-    _executions.clear()
-    _named_queries.clear()
-    _prepared_statements.clear()
+    _executions.clear_all()
+    _named_queries.clear_all()
+    _prepared_statements.clear_all()
+    _tags.clear_all()
     _workgroups = {
         "primary": {
             "Name": "primary",

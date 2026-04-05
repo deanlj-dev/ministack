@@ -22,6 +22,7 @@
 LocalStack recently moved its core services behind a paid plan. If you relied on LocalStack Community for local development and CI/CD pipelines, MiniStack is your free alternative.
 
 - **34 AWS services** emulated on a single port (4566)
+- **Multi-account simulation** — per-account resource isolation, cross-account AssumeRole, IAM policy enforcement
 - **Drop-in compatible** — works with `boto3`, AWS CLI, Terraform, CDK, Pulumi, any SDK
 - **Real infrastructure** — RDS spins up actual Postgres/MySQL containers, ElastiCache spins up real Redis, Athena runs real SQL via DuckDB, ECS runs real Docker containers
 - **Tiny footprint** — ~150MB image, ~30MB RAM at idle vs LocalStack's ~1GB image and ~500MB RAM
@@ -204,7 +205,7 @@ subnet = ec2.create_subnet(
 | **DynamoDB** | CreateTable, UpdateTable, DeleteTable, DescribeTable, ListTables, PutItem, GetItem, DeleteItem, UpdateItem, Query, Scan, BatchWriteItem, BatchGetItem, TransactWriteItems, TransactGetItems, DescribeTimeToLive, UpdateTimeToLive, DescribeContinuousBackups, UpdateContinuousBackups, DescribeEndpoints, TagResource, UntagResource, ListTagsOfResource | TTL enforced via thread-safe background reaper (60s cadence); DynamoDB Streams — `StreamSpecification` emits INSERT/MODIFY/REMOVE records on all write operations, respects `StreamViewType` |
 | **Lambda** | CreateFunction, DeleteFunction, GetFunction, GetFunctionConfiguration, ListFunctions, Invoke, UpdateFunctionCode, UpdateFunctionConfiguration, AddPermission, RemovePermission, GetPolicy, ListVersionsByFunction, PublishVersion, CreateAlias, GetAlias, UpdateAlias, DeleteAlias, ListAliases, TagResource, UntagResource, ListTags, CreateEventSourceMapping, DeleteEventSourceMapping, GetEventSourceMapping, ListEventSourceMappings, UpdateEventSourceMapping, CreateFunctionUrlConfig, GetFunctionUrlConfig, UpdateFunctionUrlConfig, DeleteFunctionUrlConfig, ListFunctionUrlConfigs, PutFunctionConcurrency, GetFunctionConcurrency, DeleteFunctionConcurrency, PutFunctionEventInvokeConfig, GetFunctionEventInvokeConfig, DeleteFunctionEventInvokeConfig, PublishLayerVersion, GetLayerVersion, GetLayerVersionByArn, ListLayerVersions, DeleteLayerVersion, ListLayers, AddLayerVersionPermission, RemoveLayerVersionPermission, GetLayerVersionPolicy | Python and Node.js runtimes execute with warm worker pool; `Publish=True` creates immutable numbered versions; Code via `ZipFile` or `S3Bucket`/`S3Key`; SQS, Kinesis, and DynamoDB Streams event source mappings; Function URL CRUD; Lambda Layers CRUD; Aliases; Concurrency; EventInvokeConfig |
 | **IAM** | CreateUser, GetUser, ListUsers, DeleteUser, CreateRole, GetRole, ListRoles, DeleteRole, CreatePolicy, GetPolicy, DeletePolicy, AttachRolePolicy, DetachRolePolicy, PutRolePolicy, GetRolePolicy, DeleteRolePolicy, ListRolePolicies, ListAttachedRolePolicies, CreateAccessKey, ListAccessKeys, DeleteAccessKey, CreateInstanceProfile, GetInstanceProfile, DeleteInstanceProfile, AddRoleToInstanceProfile, RemoveRoleFromInstanceProfile, ListInstanceProfiles, CreateGroup, GetGroup, AddUserToGroup, RemoveUserFromGroup, CreateServiceLinkedRole, CreateOpenIDConnectProvider, TagRole, UntagRole, TagUser, UntagUser, TagPolicy, UntagPolicy | |
-| **STS** | GetCallerIdentity, AssumeRole, GetSessionToken, AssumeRoleWithWebIdentity | |
+| **STS** | GetCallerIdentity, AssumeRole, GetSessionToken, AssumeRoleWithWebIdentity | Cross-account AssumeRole with trust policy validation; temporary credentials scoped to target account |
 | **SecretsManager** | CreateSecret, GetSecretValue, ListSecrets, DeleteSecret, UpdateSecret, DescribeSecret, PutSecretValue, RestoreSecret, RotateSecret, GetRandomPassword, ListSecretVersionIds, ReplicateSecretToRegions, TagResource, UntagResource, PutResourcePolicy, GetResourcePolicy, DeleteResourcePolicy, ValidateResourcePolicy | |
 | **CloudWatch Logs** | CreateLogGroup, DeleteLogGroup, DescribeLogGroups, CreateLogStream, DeleteLogStream, DescribeLogStreams, PutLogEvents, GetLogEvents, FilterLogEvents, PutRetentionPolicy, DeleteRetentionPolicy, PutSubscriptionFilter, DeleteSubscriptionFilter, DescribeSubscriptionFilters, PutMetricFilter, DeleteMetricFilter, DescribeMetricFilters, TagLogGroup, UntagLogGroup, ListTagsLogGroup, TagResource, UntagResource, ListTagsForResource, StartQuery, GetQueryResults, StopQuery, PutDestination, DeleteDestination, DescribeDestinations, PutDestinationPolicy | `FilterLogEvents` supports `*`/`?` globs, multi-term AND, `-term` exclusion |
 
@@ -405,6 +406,94 @@ ecs.stop_task(cluster="dev", task=task_arn)
 
 ---
 
+## Multi-Account Simulation
+
+MiniStack supports multiple simulated AWS accounts with full resource isolation. Each account gets its own namespace for all 34+ services — S3 buckets, SQS queues, IAM roles, and everything else are invisible across account boundaries.
+
+### Registering Accounts
+
+```bash
+# Register a new account
+curl -X POST http://localhost:4566/_ministack/accounts \
+  -d '{"AccountId": "111111111111"}'
+
+# List all accounts
+curl http://localhost:4566/_ministack/accounts
+# ["000000000000", "111111111111"]
+```
+
+### Per-Account Resources
+
+Use access keys with the pattern `AKIA{12-digit-account-id}` to route requests to a specific account:
+
+```python
+import boto3
+
+def client(service, account_id="000000000000"):
+    return boto3.client(
+        service,
+        endpoint_url="http://localhost:4566",
+        aws_access_key_id=f"AKIA{account_id}",
+        aws_secret_access_key="test",
+        region_name="us-east-1",
+    )
+
+# Create a queue in account A
+sqs_a = client("sqs", "111111111111")
+sqs_a.create_queue(QueueName="shared-queue")
+
+# Account B can't see it
+sqs_b = client("sqs", "222222222222")
+queues = sqs_b.list_queues()
+# No queues — account B's namespace is empty
+```
+
+### Cross-Account AssumeRole
+
+```python
+iam_b = client("iam", "222222222222")
+iam_b.create_role(
+    RoleName="CrossAccountRole",
+    AssumeRolePolicyDocument='{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::111111111111:root"},"Action":"sts:AssumeRole"}]}',
+)
+
+# Account A assumes the role in account B
+sts_a = client("sts", "111111111111")
+creds = sts_a.assume_role(
+    RoleArn="arn:aws:iam::222222222222:role/CrossAccountRole",
+    RoleSessionName="cross-account-session",
+)
+
+# Use the temporary credentials — requests now resolve to account B
+session = boto3.Session(
+    aws_access_key_id=creds["Credentials"]["AccessKeyId"],
+    aws_secret_access_key=creds["Credentials"]["SecretAccessKey"],
+    aws_session_token=creds["Credentials"]["SessionToken"],
+)
+s3_as_b = session.client("s3", endpoint_url="http://localhost:4566", region_name="us-east-1")
+s3_as_b.create_bucket(Bucket="cross-account-bucket")
+# Bucket is created in account B's namespace
+```
+
+### IAM Policy Enforcement (Opt-In)
+
+By default, MiniStack allows all requests (matching the permissive single-account behavior). Set `MINISTACK_ENFORCE_IAM=1` to enable cross-account policy checks:
+
+```bash
+MINISTACK_ENFORCE_IAM=1 ministack
+```
+
+When enabled:
+- Same-account requests are always allowed
+- Cross-account requests require an explicit resource-based policy (e.g., S3 bucket policy, SQS queue policy) granting access
+- Denied requests return `AccessDenied` with the action and resource ARN in the error message
+
+### Backward Compatibility
+
+Multi-account is fully backward compatible. If you don't register any accounts or use special access keys, everything routes to the default account `000000000000` — identical to previous behavior. No changes needed to existing configurations.
+
+---
+
 ## Configuration
 
 | Variable | Default | Description |
@@ -422,6 +511,7 @@ ecs.stop_task(cluster="dev", task=task_arn)
 | `PERSIST_STATE` | `0` | Set `1` to persist service state across restarts |
 | `STATE_DIR` | `/tmp/ministack-state` | Directory for persisted state files |
 | `LAMBDA_EXECUTOR` | `local` | Lambda execution mode: `local` (subprocess) or `docker` (container) |
+| `MINISTACK_ENFORCE_IAM` | `0` | Set `1` to enable IAM policy enforcement for cross-account access checks |
 | `SFN_MOCK_CONFIG` | _(unset)_ | Path to JSON file for Step Functions mock testing; compatible with AWS SFN Local format. Also accepts `LOCALSTACK_SFN_MOCK_CONFIG` |
 | `ATHENA_ENGINE` | `auto` | SQL engine for Athena: `auto`, `duckdb`, `mock` |
 
@@ -442,7 +532,7 @@ Install DuckDB for full Athena SQL compatibility: `pip install ministack[full]`.
 
 ### State Persistence
 
-When `PERSIST_STATE=1`, MiniStack saves service state to `STATE_DIR` on shutdown and reloads it on startup. Writes are atomic (write-to-tmp then rename) to prevent corruption on crash.
+When `PERSIST_STATE=1`, MiniStack saves service state to `STATE_DIR` on shutdown and reloads it on startup. State is organized per-account, so multi-account setups survive restarts. Writes are atomic (write-to-tmp then rename) to prevent corruption on crash.
 
 Services currently supporting persistence: **API Gateway v1**, **API Gateway v2**
 
@@ -505,7 +595,14 @@ Layers that ship npm packages work too — MiniStack resolves the `nodejs/node_m
                     │  └────────────────┬───────────────────┘  │
                     │                 │                        │
                     │  ┌────────────────────────────────────┐  │
+                    │  │      Account Context Resolver      │  │
+                    │  │  Resolves account ID from headers  │  │
+                    │  │  (access key, session token, etc.) │  │
+                    │  └────────────────┬───────────────────┘  │
+                    │                 │                        │
+                    │  ┌────────────────────────────────────┐  │
                     │  │         Service Handlers           │  │
+                    │  │   (scoped to resolved account)     │  │
                     │  │                                    │  │
                     │  │  S3      SQS    SNS    DynamoDB    │  │
                     │  │  Lambda  IAM    STS    Secrets     │  │
@@ -672,6 +769,7 @@ See [`Testcontainers/java-testcontainers`](Testcontainers/java-testcontainers), 
 | **WAF v2** | ✅ | Paid | ✅ |
 | **CloudFormation** | **partial** | partial | ✅ Free |
 | **KMS** | ✅ | Paid | ✅ Free |
+| **Multi-Account Simulation** | ✅ | ❌ | ✅ |
 | Cost | **Free** | Was free, now paid | $35+/mo |
 | Docker image size | ~150MB | ~1GB | ~1GB |
 | Memory at idle | ~30MB | ~500MB | ~500MB |

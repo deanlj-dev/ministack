@@ -48,24 +48,25 @@ import time
 import urllib.error
 import urllib.request
 
+from ministack.core.account_context import get_account_id
 from ministack.core.responses import error_response_json, new_uuid
+from ministack.core.scoped_state import ScopedStateStore
 
 _HOST = os.environ.get("MINISTACK_HOST", "localhost")
 _PORT = os.environ.get("GATEWAY_PORT", "4566")
 
 logger = logging.getLogger("apigateway")
 
-ACCOUNT_ID = "000000000000"
 REGION = os.environ.get("MINISTACK_REGION", "us-east-1")
 
 # ---- Module-level state ----
-_apis: dict = {}          # api_id -> api object
-_routes: dict = {}        # api_id -> {route_id -> route object}
-_integrations: dict = {}  # api_id -> {integration_id -> integration object}
-_stages: dict = {}        # api_id -> {stage_name -> stage object}
-_deployments: dict = {}   # api_id -> {deployment_id -> deployment object}
-_authorizers: dict = {}   # api_id -> {authorizer_id -> authorizer object}
-_api_tags: dict = {}      # resource_arn -> {key -> value}
+_apis = ScopedStateStore()          # api_id -> api object
+_routes = ScopedStateStore()        # api_id -> {route_id -> route object}
+_integrations = ScopedStateStore()  # api_id -> {integration_id -> integration object}
+_stages = ScopedStateStore()        # api_id -> {stage_name -> stage object}
+_deployments = ScopedStateStore()   # api_id -> {deployment_id -> deployment object}
+_authorizers = ScopedStateStore()   # api_id -> {authorizer_id -> authorizer object}
+_api_tags = ScopedStateStore()      # resource_arn -> {key -> value}
 
 
 # ---- Response helpers ----
@@ -88,25 +89,25 @@ def _api_arn(api_id: str) -> str:
 def get_state() -> dict:
     """Return full module state for persistence."""
     return {
-        "apis": _apis,
-        "routes": _routes,
-        "integrations": _integrations,
-        "stages": _stages,
-        "deployments": _deployments,
-        "authorizers": _authorizers,
-        "api_tags": _api_tags,
+        "apis": _apis.get_all_state(),
+        "routes": _routes.get_all_state(),
+        "integrations": _integrations.get_all_state(),
+        "stages": _stages.get_all_state(),
+        "deployments": _deployments.get_all_state(),
+        "authorizers": _authorizers.get_all_state(),
+        "api_tags": _api_tags.get_all_state(),
     }
 
 
 def load_persisted_state(data: dict) -> None:
     """Restore module state from a previously persisted snapshot."""
-    _apis.update(data.get("apis", {}))
-    _routes.update(data.get("routes", {}))
-    _integrations.update(data.get("integrations", {}))
-    _stages.update(data.get("stages", {}))
-    _deployments.update(data.get("deployments", {}))
-    _authorizers.update(data.get("authorizers", {}))
-    _api_tags.update(data.get("api_tags", {}))
+    _apis.restore_all_state(data.get("apis", {}))
+    _routes.restore_all_state(data.get("routes", {}))
+    _integrations.restore_all_state(data.get("integrations", {}))
+    _stages.restore_all_state(data.get("stages", {}))
+    _deployments.restore_all_state(data.get("deployments", {}))
+    _authorizers.restore_all_state(data.get("authorizers", {}))
+    _api_tags.restore_all_state(data.get("api_tags", {}))
 
 
 # ---- Control plane router ----
@@ -342,7 +343,7 @@ async def _invoke_lambda_proxy(integration, api_id, stage, path, method, headers
         "headers": dict(headers),
         "queryStringParameters": qs,
         "requestContext": {
-            "accountId": ACCOUNT_ID,
+            "accountId": get_account_id(),
             "apiId": api_id,
             "domainName": f"{api_id}.execute-api.{_HOST}",
             "http": {
@@ -713,10 +714,10 @@ def _delete_authorizer(api_id, auth_id):
 
 
 def reset():
-    _apis.clear()
-    _routes.clear()
-    _integrations.clear()
-    _stages.clear()
-    _deployments.clear()
-    _authorizers.clear()
-    _api_tags.clear()
+    _apis.clear_all()
+    _routes.clear_all()
+    _integrations.clear_all()
+    _stages.clear_all()
+    _deployments.clear_all()
+    _authorizers.clear_all()
+    _api_tags.clear_all()

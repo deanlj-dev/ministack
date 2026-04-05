@@ -8,18 +8,19 @@ Supports: RequestCertificate, DescribeCertificate, ListCertificates,
 """
 
 import json
-import os
 import logging
+import os
 import time
 
+from ministack.core.account_context import get_account_id
 from ministack.core.responses import error_response_json, json_response, new_uuid, now_iso
+from ministack.core.scoped_state import ScopedStateStore
 
 logger = logging.getLogger("acm")
 
-ACCOUNT_ID = "000000000000"
 REGION = os.environ.get("MINISTACK_REGION", "us-east-1")
 
-_certificates: dict = {}  # arn -> certificate dict
+_certificates = ScopedStateStore()  # arn -> certificate dict
 
 
 def _future_iso(seconds):
@@ -27,7 +28,7 @@ def _future_iso(seconds):
 
 
 def _cert_arn():
-    return f"arn:aws:acm:{REGION}:{ACCOUNT_ID}:certificate/{new_uuid()}"
+    return f"arn:aws:acm:{REGION}:{get_account_id()}:certificate/{new_uuid()}"
 
 
 def _validation_options(domain, method):
@@ -235,4 +236,4 @@ def _resend_validation_email(data):
 
 
 def reset():
-    _certificates.clear()
+    _certificates.clear_all()
