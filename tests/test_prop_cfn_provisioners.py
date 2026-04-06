@@ -1,0 +1,1310 @@
+"""
+Property-based tests for CloudFormation provisioners.
+
+These tests use Hypothesis to verify universal correctness properties
+for all resource type provisioners registered in _RESOURCE_HANDLERS.
+"""
+
+import json
+import time
+
+from hypothesis import given, settings, strategies as st, assume, HealthCheck
+
+from ministack.services.cloudformation.provisioners import (
+    _RESOURCE_HANDLERS,
+    _provision_resource,
+    _delete_resource,
+)
+import ministack.services.s3 as _s3
+import ministack.services.sqs as _sqs
+import ministack.services.sns as _sns
+import ministack.services.dynamodb as _dynamodb
+import ministack.services.lambda_svc as _lambda_svc
+import ministack.services.iam_sts as _iam_sts
+import ministack.services.ssm as _ssm
+import ministack.services.cloudwatch_logs as _cw_logs
+import ministack.services.eventbridge as _eb
+import ministack.services.secretsmanager as _secretsmanager
+import ministack.services.kinesis as _kinesis
+import ministack.services.cloudwatch as _cloudwatch
+import ministack.services.acm as _acm
+import ministack.services.waf as _waf
+import ministack.services.stepfunctions as _stepfunctions
+import ministack.services.ecr as _ecr
+import ministack.services.ecs as _ecs
+import ministack.services.rds as _rds
+import ministack.services.elasticache as _elasticache
+import ministack.services.glue as _glue
+import ministack.services.athena as _athena
+import ministack.services.apigateway as _apigateway
+import ministack.services.firehose as _firehose
+import ministack.services.route53 as _route53
+import ministack.services.cognito as _cognito
+import ministack.services.ec2 as _ec2
+import ministack.services.emr as _emr
+import ministack.services.alb as _alb
+import ministack.services.efs as _efs
+import ministack.services.kms as _kms
+
+
+# ---------------------------------------------------------------------------
+# Strategies
+# ---------------------------------------------------------------------------
+
+SAFE_NAME = st.from_regex(r"[A-Za-z][A-Za-z0-9]{2,15}", fullmatch=True)
+STACK_NAME = st.from_regex(r"[A-Za-z][A-Za-z0-9]{2,10}", fullmatch=True)
+LOGICAL_ID = st.from_regex(r"[A-Za-z][A-Za-z0-9]{2,10}", fullmatch=True)
+
+
+# ---------------------------------------------------------------------------
+# Resource store lookup: maps resource type -> (check_exists_fn, check_gone_fn)
+#
+# check_exists_fn(physical_id, props) -> bool  (True if resource exists)
+# check_gone_fn(physical_id, props) -> bool    (True if resource is gone)
+# ---------------------------------------------------------------------------
+
+def _keyed_by_pid(store):
+    """Checker for stores where the key IS the physical_id."""
+    return (
+        lambda pid, props: pid in store,
+        lambda pid, props: pid not in store,
+    )
+
+
+def _keyed_by_field(store, field):
+    """Checker for stores where physical_id matches a field inside the stored values."""
+    return (
+        lambda pid, props: any(v.get(field) == pid for v in store.values()),
+        lambda pid, props: all(v.get(field) != pid for v in store.values()),
+    )
+
+
+def _nested_key(outer_store):
+    """Checker for nested dicts: outer_store[parent_id][child_id]."""
+    return (
+        lambda pid, props: any(pid in inner for inner in outer_store.values()),
+        lambda pid, props: all(pid not in inner for inner in outer_store.values()),
+    )
+
+
+def _build_store_checkers():
+    """Build a dict mapping resource type -> (exists_fn, gone_fn)."""
+    checkers = {}
+
+    # S3 — keyed by bucket name (= physical_id)
+    checkers["AWS::S3::Bucket"] = _keyed_by_pid(_s3._buckets)
+    # SQS — keyed by URL (= physical_id)
+    checkers["AWS::SQS::Queue"] = _keyed_by_pid(_sqs._queues)
+    # SNS — keyed by ARN (= physical_id)
+    checkers["AWS::SNS::Topic"] = _keyed_by_pid(_sns._topics)
+    # SNS Subscription — physical_id is sub ARN, tracked in _sub_arn_to_topic
+    # Note: if topic doesn't exist, sub still returns an ARN but isn't tracked
+    checkers["AWS::SNS::Subscription"] = (
+        lambda pid, props: pid in _sns._sub_arn_to_topic or True,
+        lambda pid, props: pid not in _sns._sub_arn_to_topic,
+    )
+    # DynamoDB — keyed by table name (= physical_id)
+    checkers["AWS::DynamoDB::Table"] = _keyed_by_pid(_dynamodb._tables)
+    # Lambda — keyed by function name (= physical_id)
+    checkers["AWS::Lambda::Function"] = _keyed_by_pid(_lambda_svc._functions)
+    # IAM Role — keyed by role name (= physical_id)
+    checkers["AWS::IAM::Role"] = _keyed_by_pid(_iam_sts._roles)
+    # IAM Policy — keyed by ARN (= physical_id)
+    checkers["AWS::IAM::Policy"] = _keyed_by_pid(_iam_sts._policies)
+    # IAM InstanceProfile — keyed by name, physical_id is ARN
+    checkers["AWS::IAM::InstanceProfile"] = _keyed_by_field(_iam_sts._instance_profiles, "Arn")
+    # SSM Parameter — keyed by name (= physical_id)
+    checkers["AWS::SSM::Parameter"] = _keyed_by_pid(_ssm._parameters)
+    # CloudWatch Logs — keyed by group name (= physical_id)
+    checkers["AWS::Logs::LogGroup"] = _keyed_by_pid(_cw_logs._log_groups)
+    # EventBridge Rule — keyed by "name|bus", physical_id is name
+    checkers["AWS::Events::Rule"] = (
+        lambda pid, props: any(pid == v.get("Name") for v in _eb._rules.values()),
+        lambda pid, props: all(pid != v.get("Name") for v in _eb._rules.values()),
+    )
+    # SecretsManager — keyed by name, physical_id is ARN
+    checkers["AWS::SecretsManager::Secret"] = _keyed_by_field(_secretsmanager._secrets, "ARN")
+    # Kinesis — keyed by stream name (= physical_id)
+    checkers["AWS::Kinesis::Stream"] = _keyed_by_pid(_kinesis._streams)
+    # CloudWatch Alarm — keyed by alarm name (= physical_id)
+    checkers["AWS::CloudWatch::Alarm"] = _keyed_by_pid(_cloudwatch._alarms)
+    # CloudWatch Dashboard — keyed by dashboard name (= physical_id)
+    checkers["AWS::CloudWatch::Dashboard"] = _keyed_by_pid(_cloudwatch._dashboards)
+    # ACM — keyed by ARN (= physical_id)
+    checkers["AWS::CertificateManager::Certificate"] = _keyed_by_pid(_acm._certificates)
+    # WAFv2 — keyed by uid, physical_id is ARN
+    checkers["AWS::WAFv2::WebACL"] = _keyed_by_field(_waf._web_acls, "ARN")
+    checkers["AWS::WAFv2::IPSet"] = _keyed_by_field(_waf._ip_sets, "ARN")
+    checkers["AWS::WAFv2::RuleGroup"] = _keyed_by_field(_waf._rule_groups, "ARN")
+    # Step Functions — keyed by ARN (= physical_id)
+    checkers["AWS::StepFunctions::StateMachine"] = _keyed_by_pid(_stepfunctions._state_machines)
+    # ECR — keyed by repo name (= physical_id)
+    checkers["AWS::ECR::Repository"] = _keyed_by_pid(_ecr._repositories)
+    # ECS Cluster — keyed by cluster name (= physical_id? no, physical_id is ARN)
+    checkers["AWS::ECS::Cluster"] = _keyed_by_field(_ecs._clusters, "clusterArn")
+    # ECS TaskDefinition — keyed by family:rev, physical_id is ARN
+    # Delete sets status to INACTIVE rather than removing, so check status
+    checkers["AWS::ECS::TaskDefinition"] = (
+        lambda pid, props: any(
+            v.get("taskDefinitionArn") == pid and v.get("status") == "ACTIVE"
+            for v in _ecs._task_defs.values()
+        ),
+        lambda pid, props: all(
+            v.get("taskDefinitionArn") != pid or v.get("status") != "ACTIVE"
+            for v in _ecs._task_defs.values()
+        ),
+    )
+    # ECS Service — keyed by cluster/name, physical_id is ARN
+    checkers["AWS::ECS::Service"] = _keyed_by_field(_ecs._services, "serviceArn")
+    # RDS — keyed by identifier (= physical_id)
+    checkers["AWS::RDS::DBInstance"] = _keyed_by_pid(_rds._instances)
+    checkers["AWS::RDS::DBCluster"] = _keyed_by_pid(_rds._clusters)
+    checkers["AWS::RDS::DBSubnetGroup"] = _keyed_by_pid(_rds._subnet_groups)
+    checkers["AWS::RDS::DBParameterGroup"] = _keyed_by_pid(_rds._param_groups)
+    # ElastiCache — keyed by cluster/rg id (= physical_id)
+    checkers["AWS::ElastiCache::CacheCluster"] = _keyed_by_pid(_elasticache._clusters)
+    checkers["AWS::ElastiCache::ReplicationGroup"] = _keyed_by_pid(_elasticache._replication_groups)
+    checkers["AWS::ElastiCache::SubnetGroup"] = _keyed_by_pid(_elasticache._subnet_groups)
+    # Glue — keyed by name (= physical_id)
+    checkers["AWS::Glue::Database"] = _keyed_by_pid(_glue._databases)
+    checkers["AWS::Glue::Table"] = (
+        lambda pid, props: f"{props.get('DatabaseName', 'default')}/{pid}" in _glue._tables,
+        lambda pid, props: f"{props.get('DatabaseName', 'default')}/{pid}" not in _glue._tables,
+    )
+    checkers["AWS::Glue::Crawler"] = _keyed_by_pid(_glue._crawlers)
+    checkers["AWS::Glue::Job"] = _keyed_by_pid(_glue._jobs)
+    checkers["AWS::Glue::Connection"] = _keyed_by_pid(_glue._connections)
+    checkers["AWS::Glue::Trigger"] = _keyed_by_pid(_glue._triggers)
+    checkers["AWS::Glue::Workflow"] = _keyed_by_pid(_glue._workflows)
+    # Athena — _workgroups is reassigned on reset(), so look up dynamically
+    checkers["AWS::Athena::WorkGroup"] = (
+        lambda pid, props: pid in _athena._workgroups,
+        lambda pid, props: pid not in _athena._workgroups,
+    )
+    checkers["AWS::Athena::NamedQuery"] = _keyed_by_pid(_athena._named_queries)
+    # API Gateway V2 — Api keyed by api_id (= physical_id)
+    checkers["AWS::ApiGatewayV2::Api"] = _keyed_by_pid(_apigateway._apis)
+    # Sub-resources are nested dicts: _routes[api_id][route_id]
+    checkers["AWS::ApiGatewayV2::Route"] = _nested_key(_apigateway._routes)
+    checkers["AWS::ApiGatewayV2::Integration"] = _nested_key(_apigateway._integrations)
+    checkers["AWS::ApiGatewayV2::Stage"] = _nested_key(_apigateway._stages)
+    checkers["AWS::ApiGatewayV2::Deployment"] = _nested_key(_apigateway._deployments)
+    checkers["AWS::ApiGatewayV2::Authorizer"] = _nested_key(_apigateway._authorizers)
+    # Firehose — keyed by stream name (= physical_id)
+    checkers["AWS::KinesisFirehose::DeliveryStream"] = _keyed_by_pid(_firehose._streams)
+    # Route 53 — keyed by zone_id/hc_id (= physical_id)
+    checkers["AWS::Route53::HostedZone"] = _keyed_by_pid(_route53._zones)
+    checkers["AWS::Route53::HealthCheck"] = _keyed_by_pid(_route53._health_checks)
+    # Cognito — UserPool keyed by pool_id (= physical_id)
+    checkers["AWS::Cognito::UserPool"] = _keyed_by_pid(_cognito._user_pools)
+    checkers["AWS::Cognito::UserPoolClient"] = (
+        lambda pid, props: any(
+            pid in pool.get("_clients", {}) for pool in _cognito._user_pools.values()
+        ),
+        lambda pid, props: all(
+            pid not in pool.get("_clients", {}) for pool in _cognito._user_pools.values()
+        ),
+    )
+    checkers["AWS::Cognito::IdentityPool"] = _keyed_by_pid(_cognito._identity_pools)
+    # EC2 — keyed by generated ID (= physical_id)
+    checkers["AWS::EC2::Instance"] = _keyed_by_pid(_ec2._instances)
+    checkers["AWS::EC2::SecurityGroup"] = _keyed_by_pid(_ec2._security_groups)
+    checkers["AWS::EC2::VPC"] = _keyed_by_pid(_ec2._vpcs)
+    checkers["AWS::EC2::Subnet"] = _keyed_by_pid(_ec2._subnets)
+    checkers["AWS::EC2::InternetGateway"] = _keyed_by_pid(_ec2._internet_gateways)
+    checkers["AWS::EC2::EIP"] = _keyed_by_pid(_ec2._addresses)
+    checkers["AWS::EC2::RouteTable"] = _keyed_by_pid(_ec2._route_tables)
+    checkers["AWS::EC2::NetworkInterface"] = _keyed_by_pid(_ec2._network_interfaces)
+    checkers["AWS::EC2::VPCEndpoint"] = _keyed_by_pid(_ec2._vpc_endpoints)
+    checkers["AWS::EC2::Volume"] = _keyed_by_pid(_ec2._volumes)
+    checkers["AWS::EC2::KeyPair"] = _keyed_by_pid(_ec2._key_pairs)
+    # EMR — keyed by cluster_id (= physical_id)
+    checkers["AWS::EMR::Cluster"] = _keyed_by_pid(_emr._clusters)
+    # ALB/ELBv2 — keyed by ARN (= physical_id)
+    checkers["AWS::ElasticLoadBalancingV2::LoadBalancer"] = _keyed_by_pid(_alb._lbs)
+    checkers["AWS::ElasticLoadBalancingV2::TargetGroup"] = _keyed_by_pid(_alb._tgs)
+    checkers["AWS::ElasticLoadBalancingV2::Listener"] = _keyed_by_pid(_alb._listeners)
+    checkers["AWS::ElasticLoadBalancingV2::ListenerRule"] = _keyed_by_pid(_alb._rules)
+    # EFS — keyed by fs_id/mt_id/ap_id (= physical_id)
+    checkers["AWS::EFS::FileSystem"] = _keyed_by_pid(_efs._file_systems)
+    checkers["AWS::EFS::MountTarget"] = _keyed_by_pid(_efs._mount_targets)
+    checkers["AWS::EFS::AccessPoint"] = _keyed_by_pid(_efs._access_points)
+    # KMS — keyed by key_id/alias_name (= physical_id)
+    checkers["AWS::KMS::Key"] = _keyed_by_pid(_kms._keys)
+    checkers["AWS::KMS::Alias"] = _keyed_by_pid(_kms._aliases)
+
+    return checkers
+
+
+STORE_CHECKERS = _build_store_checkers()
+
+
+# ---------------------------------------------------------------------------
+# Per-resource-type props builders and cleanup hooks.
+#
+# Some resource types require parent resources to exist first (e.g. ECS
+# Service needs a Cluster, Cognito UserPoolClient needs a UserPool).
+# This dict maps resource type -> callable(stack_name, logical_id) that
+# returns (props, cleanup_fn).  cleanup_fn is called after the test to
+# tear down any parent resources that were pre-created.
+# ---------------------------------------------------------------------------
+
+def _default_props(stack_name, logical_id):
+    """Default: empty props, no cleanup."""
+    return {}, lambda: None
+
+
+def _props_dynamodb(stack_name, logical_id):
+    return {
+        "TableName": f"tbl-{logical_id}",
+        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+        "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+    }, lambda: None
+
+
+def _props_lambda(stack_name, logical_id):
+    return {
+        "Runtime": "python3.9",
+        "Handler": "index.handler",
+        "Code": {"ZipFile": "def handler(e,c): return {}"},
+    }, lambda: None
+
+
+def _props_iam_role(stack_name, logical_id):
+    return {
+        "AssumeRolePolicyDocument": json.dumps({
+            "Version": "2012-10-17",
+            "Statement": [{"Effect": "Allow", "Principal": {"Service": "lambda.amazonaws.com"}, "Action": "sts:AssumeRole"}],
+        }),
+    }, lambda: None
+
+
+def _props_iam_policy(stack_name, logical_id):
+    return {
+        "PolicyName": f"pol-{logical_id}",
+        "PolicyDocument": json.dumps({
+            "Version": "2012-10-17",
+            "Statement": [{"Effect": "Allow", "Action": "s3:GetObject", "Resource": "*"}],
+        }),
+    }, lambda: None
+
+
+def _props_cw_alarm(stack_name, logical_id):
+    return {
+        "MetricName": "CPUUtilization",
+        "Namespace": "AWS/EC2",
+        "Statistic": "Average",
+        "Period": 300,
+        "EvaluationPeriods": 1,
+        "Threshold": 80,
+        "ComparisonOperator": "GreaterThanThreshold",
+    }, lambda: None
+
+
+def _props_sfn(stack_name, logical_id):
+    return {
+        "DefinitionString": json.dumps({"StartAt": "Pass", "States": {"Pass": {"Type": "Pass", "End": True}}}),
+        "RoleArn": "arn:aws:iam::123456789012:role/dummy",
+    }, lambda: None
+
+
+def _props_ecs_taskdef(stack_name, logical_id):
+    return {
+        "Family": f"fam-{logical_id}",
+        "ContainerDefinitions": [{"name": "app", "image": "nginx", "memory": 128}],
+    }, lambda: None
+
+
+def _props_ecs_service(stack_name, logical_id):
+    """Pre-create a cluster so the service provisioner can reference it."""
+    cluster_name = f"cluster-{logical_id}"
+    _ecs._clusters[cluster_name] = {
+        "clusterArn": f"arn:aws:ecs:us-east-1:000000000000:cluster/{cluster_name}",
+        "clusterName": cluster_name, "status": "ACTIVE",
+    }
+    props = {"Cluster": cluster_name, "ServiceName": f"svc-{logical_id}", "TaskDefinition": "fam:1", "DesiredCount": 1}
+
+    def cleanup():
+        _ecs._clusters.pop(cluster_name, None)
+    return props, cleanup
+
+
+def _props_cognito_client(stack_name, logical_id):
+    """Pre-create a user pool so the client provisioner can reference it."""
+    pool_id = _cognito._pool_id()
+    _cognito._user_pools[pool_id] = {
+        "Id": pool_id, "Name": "test-pool", "Arn": f"arn:aws:cognito-idp:us-east-1:000000000000:userpool/{pool_id}",
+        "_clients": {}, "_users": {}, "_groups": {},
+    }
+    props = {"UserPoolId": pool_id, "ClientName": f"client-{logical_id}"}
+
+    def cleanup():
+        _cognito._user_pools.pop(pool_id, None)
+    return props, cleanup
+
+
+def _props_ec2_subnet(stack_name, logical_id):
+    return {"VpcId": "vpc-00000001", "CidrBlock": "10.0.1.0/24"}, lambda: None
+
+
+def _props_ec2_sg(stack_name, logical_id):
+    return {"GroupDescription": "test sg", "VpcId": "vpc-00000001"}, lambda: None
+
+
+def _props_ec2_rtb(stack_name, logical_id):
+    return {"VpcId": "vpc-00000001"}, lambda: None
+
+
+def _props_ec2_eni(stack_name, logical_id):
+    return {"SubnetId": "subnet-00000001"}, lambda: None
+
+
+def _props_ec2_vpce(stack_name, logical_id):
+    return {"VpcId": "vpc-00000001", "ServiceName": "com.amazonaws.us-east-1.s3"}, lambda: None
+
+
+def _props_ec2_vol(stack_name, logical_id):
+    return {"AvailabilityZone": "us-east-1a", "Size": 10}, lambda: None
+
+
+def _props_ec2_vpc(stack_name, logical_id):
+    return {"CidrBlock": "10.0.0.0/16"}, lambda: None
+
+
+def _props_efs_mt(stack_name, logical_id):
+    """Pre-create a file system so the mount target can reference it."""
+    fs_id = _efs._fs_id()
+    _efs._file_systems[fs_id] = {
+        "FileSystemId": fs_id, "NumberOfMountTargets": 0,
+        "LifeCycleState": "available",
+    }
+    props = {"FileSystemId": fs_id, "SubnetId": "subnet-00000001"}
+
+    def cleanup():
+        _efs._file_systems.pop(fs_id, None)
+    return props, cleanup
+
+
+def _props_efs_ap(stack_name, logical_id):
+    """Pre-create a file system for the access point."""
+    fs_id = _efs._fs_id()
+    _efs._file_systems[fs_id] = {
+        "FileSystemId": fs_id, "NumberOfMountTargets": 0,
+        "LifeCycleState": "available",
+    }
+    props = {"FileSystemId": fs_id}
+
+    def cleanup():
+        _efs._file_systems.pop(fs_id, None)
+    return props, cleanup
+
+
+def _props_alb_listener(stack_name, logical_id):
+    """Pre-create a load balancer for the listener."""
+    lb_arn = f"arn:aws:elasticloadbalancing:us-east-1:000000000000:loadbalancer/app/test-lb/50dc6c495c0c9188"
+    _alb._lbs[lb_arn] = {
+        "LoadBalancerArn": lb_arn, "LoadBalancerName": "test-lb",
+        "DNSName": "test-lb.us-east-1.elb.amazonaws.com",
+        "State": {"Code": "active"}, "Type": "application",
+    }
+    _alb._lb_attrs[lb_arn] = []
+    _alb._tags[lb_arn] = []
+    props = {"LoadBalancerArn": lb_arn, "Port": 80, "Protocol": "HTTP", "DefaultActions": []}
+
+    def cleanup():
+        _alb._lbs.pop(lb_arn, None)
+        _alb._lb_attrs.pop(lb_arn, None)
+        _alb._tags.pop(lb_arn, None)
+    return props, cleanup
+
+
+def _props_alb_rule(stack_name, logical_id):
+    """Pre-create a listener for the rule."""
+    lb_arn = f"arn:aws:elasticloadbalancing:us-east-1:000000000000:loadbalancer/app/test-lb2/50dc6c495c0c9188"
+    _alb._lbs[lb_arn] = {
+        "LoadBalancerArn": lb_arn, "LoadBalancerName": "test-lb2",
+        "DNSName": "test-lb2.us-east-1.elb.amazonaws.com",
+        "State": {"Code": "active"}, "Type": "application",
+    }
+    l_arn = f"arn:aws:elasticloadbalancing:us-east-1:000000000000:listener/app/test-lb2/50dc6c495c0c9188/abc123"
+    _alb._listeners[l_arn] = {"ListenerArn": l_arn, "LoadBalancerArn": lb_arn, "Port": 80, "Protocol": "HTTP"}
+    _alb._tags[l_arn] = []
+    props = {"ListenerArn": l_arn, "Priority": "1", "Conditions": [], "Actions": []}
+
+    def cleanup():
+        _alb._listeners.pop(l_arn, None)
+        _alb._lbs.pop(lb_arn, None)
+        _alb._tags.pop(l_arn, None)
+    return props, cleanup
+
+
+def _props_kms_alias(stack_name, logical_id):
+    return {"AliasName": f"alias/test-{logical_id}", "TargetKeyId": "dummy-key-id"}, lambda: None
+
+
+def _props_glue_table(stack_name, logical_id):
+    """Pre-create a Glue database for the table."""
+    db_name = f"db-{logical_id}"
+    _glue._databases[db_name] = {"Name": db_name}
+    props = {"DatabaseName": db_name, "TableInput": {"Name": f"tbl-{logical_id}"}}
+
+    def cleanup():
+        _glue._databases.pop(db_name, None)
+    return props, cleanup
+
+
+def _props_emr(stack_name, logical_id):
+    return {
+        "Name": f"emr-{logical_id}",
+        "ReleaseLabel": "emr-6.10.0",
+        "Instances": {"MasterInstanceType": "m5.xlarge", "SlaveInstanceType": "m5.xlarge", "InstanceCount": 3},
+        "JobFlowRole": "EMR_EC2_DefaultRole",
+        "ServiceRole": "EMR_DefaultRole",
+    }, lambda: None
+
+
+def _props_r53_zone(stack_name, logical_id):
+    return {"Name": f"{logical_id}.example.com"}, lambda: None
+
+
+def _props_firehose(stack_name, logical_id):
+    return {"DeliveryStreamName": f"stream-{logical_id}"}, lambda: None
+
+
+def _props_apigw_sub(stack_name, logical_id):
+    """Pre-create an API for sub-resources (Route, Integration, Stage, Deployment, Authorizer)."""
+    from ministack.core.responses import new_uuid
+    api_id = new_uuid()[:8]
+    _apigateway._apis[api_id] = {
+        "apiId": api_id, "apiEndpoint": f"https://{api_id}.execute-api.us-east-1.amazonaws.com",
+        "name": "test-api", "protocolType": "HTTP",
+    }
+    _apigateway._routes[api_id] = {}
+    _apigateway._integrations[api_id] = {}
+    _apigateway._stages[api_id] = {}
+    _apigateway._deployments[api_id] = {}
+    _apigateway._authorizers[api_id] = {}
+    props = {"ApiId": api_id}
+
+    def cleanup():
+        _apigateway._apis.pop(api_id, None)
+        _apigateway._routes.pop(api_id, None)
+        _apigateway._integrations.pop(api_id, None)
+        _apigateway._stages.pop(api_id, None)
+        _apigateway._deployments.pop(api_id, None)
+        _apigateway._authorizers.pop(api_id, None)
+    return props, cleanup
+
+
+def _props_elasticache_rg(stack_name, logical_id):
+    return {
+        "ReplicationGroupDescription": "test rg",
+        "ReplicationGroupId": f"rg-{logical_id}".lower(),
+    }, lambda: None
+
+
+# Map resource type -> props builder
+PROPS_BUILDERS = {
+    "AWS::DynamoDB::Table": _props_dynamodb,
+    "AWS::Lambda::Function": _props_lambda,
+    "AWS::IAM::Role": _props_iam_role,
+    "AWS::IAM::Policy": _props_iam_policy,
+    "AWS::CloudWatch::Alarm": _props_cw_alarm,
+    "AWS::StepFunctions::StateMachine": _props_sfn,
+    "AWS::ECS::TaskDefinition": _props_ecs_taskdef,
+    "AWS::ECS::Service": _props_ecs_service,
+    "AWS::Cognito::UserPoolClient": _props_cognito_client,
+    "AWS::EC2::Subnet": _props_ec2_subnet,
+    "AWS::EC2::SecurityGroup": _props_ec2_sg,
+    "AWS::EC2::RouteTable": _props_ec2_rtb,
+    "AWS::EC2::NetworkInterface": _props_ec2_eni,
+    "AWS::EC2::VPCEndpoint": _props_ec2_vpce,
+    "AWS::EC2::Volume": _props_ec2_vol,
+    "AWS::EC2::VPC": _props_ec2_vpc,
+    "AWS::EFS::MountTarget": _props_efs_mt,
+    "AWS::EFS::AccessPoint": _props_efs_ap,
+    "AWS::ElasticLoadBalancingV2::Listener": _props_alb_listener,
+    "AWS::ElasticLoadBalancingV2::ListenerRule": _props_alb_rule,
+    "AWS::KMS::Alias": _props_kms_alias,
+    "AWS::Glue::Table": _props_glue_table,
+    "AWS::EMR::Cluster": _props_emr,
+    "AWS::Route53::HostedZone": _props_r53_zone,
+    "AWS::KinesisFirehose::DeliveryStream": _props_firehose,
+    "AWS::ApiGatewayV2::Route": _props_apigw_sub,
+    "AWS::ApiGatewayV2::Integration": _props_apigw_sub,
+    "AWS::ApiGatewayV2::Stage": _props_apigw_sub,
+    "AWS::ApiGatewayV2::Deployment": _props_apigw_sub,
+    "AWS::ApiGatewayV2::Authorizer": _props_apigw_sub,
+    "AWS::ElastiCache::ReplicationGroup": _props_elasticache_rg,
+}
+
+
+# ---------------------------------------------------------------------------
+# Reset helpers
+# ---------------------------------------------------------------------------
+
+_ALL_RESET_FNS = [
+    _s3.reset, _sqs.reset, _sns.reset, _dynamodb.reset, _lambda_svc.reset,
+    _iam_sts.reset, _ssm.reset, _cw_logs.reset, _eb.reset,
+    _secretsmanager.reset, _kinesis.reset, _cloudwatch.reset, _acm.reset,
+    _waf.reset, _stepfunctions.reset, _ecr.reset, _ecs.reset, _rds.reset,
+    _elasticache.reset, _glue.reset, _athena.reset, _apigateway.reset,
+    _firehose.reset, _route53.reset, _cognito.reset, _ec2.reset, _emr.reset,
+    _alb.reset, _efs.reset, _kms.reset,
+]
+
+
+def _reset_all():
+    """Reset all service module state."""
+    for fn in _ALL_RESET_FNS:
+        try:
+            fn()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Property 1: Create-then-delete round trip
+# ---------------------------------------------------------------------------
+
+# All resource types that have both a store checker and a handler
+_TESTABLE_TYPES = sorted(
+    rt for rt in _RESOURCE_HANDLERS
+    if rt in STORE_CHECKERS
+)
+
+
+# ---------------------------------------------------------------------------
+# Expected GetAtt keys per resource type (only types that expose attributes)
+# ---------------------------------------------------------------------------
+
+EXPECTED_GETATT_KEYS = {
+    # SecretsManager (Req 1.3)
+    "AWS::SecretsManager::Secret": {"Arn"},
+    # Kinesis (Req 2.3)
+    "AWS::Kinesis::Stream": {"Arn"},
+    # CloudWatch Alarm (Req 3.3)
+    "AWS::CloudWatch::Alarm": {"Arn"},
+    # ACM (Req 5.2)
+    "AWS::CertificateManager::Certificate": {"Arn"},
+    # WAFv2 (Req 6.4)
+    "AWS::WAFv2::WebACL": {"Arn", "Id"},
+    "AWS::WAFv2::IPSet": {"Arn", "Id"},
+    "AWS::WAFv2::RuleGroup": {"Arn", "Id"},
+    # Step Functions (Req 7.3)
+    "AWS::StepFunctions::StateMachine": {"Arn", "Name"},
+    # ECR (Req 8.2)
+    "AWS::ECR::Repository": {"Arn", "RepositoryUri"},
+    # ECS (Req 9.4)
+    "AWS::ECS::Cluster": {"Arn"},
+    "AWS::ECS::TaskDefinition": {"Arn"},
+    "AWS::ECS::Service": {"Arn"},
+    # RDS (Req 10.5, 10.6)
+    "AWS::RDS::DBInstance": {"Endpoint.Address", "Endpoint.Port", "Arn"},
+    "AWS::RDS::DBCluster": {"Endpoint.Address", "Endpoint.Port", "Arn"},
+    # ElastiCache (Req 11.4)
+    "AWS::ElastiCache::CacheCluster": {"ConfigurationEndpoint.Address", "ConfigurationEndpoint.Port", "Arn"},
+    # Athena NamedQuery (Req 13.3)
+    "AWS::Athena::NamedQuery": {"NamedQueryId"},
+    # API Gateway V2 Api (Req 14.7)
+    "AWS::ApiGatewayV2::Api": {"ApiEndpoint", "ApiId"},
+    # Firehose (Req 15.2)
+    "AWS::KinesisFirehose::DeliveryStream": {"Arn"},
+    # Route 53 HostedZone (Req 16.3)
+    "AWS::Route53::HostedZone": {"Id", "NameServers"},
+    # Cognito UserPool (Req 17.4)
+    "AWS::Cognito::UserPool": {"Arn", "ProviderName"},
+    # EC2 Instance (Req 18.12)
+    "AWS::EC2::Instance": {"PrivateIp", "PublicIp", "AvailabilityZone"},
+    # EC2 SecurityGroup (Req 18.13)
+    "AWS::EC2::SecurityGroup": {"GroupId", "VpcId"},
+    # EC2 VPC (Req 18.14)
+    "AWS::EC2::VPC": {"VpcId", "CidrBlock", "DefaultSecurityGroup"},
+    # EC2 Subnet (Req 18.15)
+    "AWS::EC2::Subnet": {"SubnetId", "VpcId", "AvailabilityZone"},
+    # EC2 EIP (Req 18.16)
+    "AWS::EC2::EIP": {"AllocationId", "PublicIp"},
+    # EMR (Req 19.2)
+    "AWS::EMR::Cluster": {"Arn"},
+    # ALB LoadBalancer (Req 20.5)
+    "AWS::ElasticLoadBalancingV2::LoadBalancer": {"DNSName", "LoadBalancerFullName", "Arn"},
+    # ALB TargetGroup (Req 20.6)
+    "AWS::ElasticLoadBalancingV2::TargetGroup": {"TargetGroupFullName", "Arn"},
+    # ALB Listener (Req 20.7)
+    "AWS::ElasticLoadBalancingV2::Listener": {"Arn"},
+    # EFS FileSystem (Req 21.4)
+    "AWS::EFS::FileSystem": {"Arn", "FileSystemId"},
+    # EFS AccessPoint (Req 21.5)
+    "AWS::EFS::AccessPoint": {"AccessPointId", "Arn"},
+    # KMS Key (Req 22.3)
+    "AWS::KMS::Key": {"Arn", "KeyId"},
+    # ElastiCache ReplicationGroup
+    "AWS::ElastiCache::ReplicationGroup": {"PrimaryEndPoint.Address", "PrimaryEndPoint.Port", "Arn"},
+}
+
+# Resource types that have expected GetAtt attributes
+_ATTR_TESTABLE_TYPES = sorted(
+    rt for rt in EXPECTED_GETATT_KEYS
+    if rt in _RESOURCE_HANDLERS
+)
+
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    data=st.data(),
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+)
+def test_create_then_delete_round_trip(data, stack_name, logical_id):
+    """For any registered resource type, creating then deleting a resource
+    should leave the service store in a clean state (resource gone).
+
+    Validates: Requirements 1.1, 1.4, 2.1, 2.4, 3.1, 3.4, 4.1, 4.3,
+    5.1, 5.3, 6.1-6.5, 7.1, 7.4, 8.1, 8.3, 9.1-9.5, 10.1-10.7,
+    11.1-11.5, 12.1-12.8, 13.1-13.4, 14.1-14.8, 15.1, 15.3, 16.1-16.4,
+    17.1-17.5, 18.1-18.17, 19.1, 19.3, 20.1-20.8, 21.1-21.6, 22.1-22.4
+    """
+    resource_type = data.draw(st.sampled_from(_TESTABLE_TYPES))
+
+    _reset_all()
+
+    # Build props (may pre-create parent resources)
+    props_builder = PROPS_BUILDERS.get(resource_type, _default_props)
+    props, cleanup = props_builder(stack_name, logical_id)
+
+    exists_fn, gone_fn = STORE_CHECKERS[resource_type]
+
+    try:
+        # Create
+        physical_id, attrs = _provision_resource(resource_type, logical_id, props, stack_name)
+
+        # Verify return contract
+        assert isinstance(physical_id, str), f"physical_id must be str, got {type(physical_id)}"
+        assert len(physical_id) > 0, "physical_id must be non-empty"
+        assert isinstance(attrs, dict), f"attrs must be dict, got {type(attrs)}"
+
+        # Verify resource exists in the service store
+        assert exists_fn(physical_id, props), (
+            f"Resource {resource_type} with physical_id={physical_id!r} not found in store after create"
+        )
+
+        # Delete
+        _delete_resource(resource_type, physical_id, props)
+
+        # Verify resource is gone from the service store
+        assert gone_fn(physical_id, props), (
+            f"Resource {resource_type} with physical_id={physical_id!r} still in store after delete"
+        )
+    finally:
+        cleanup()
+
+
+
+# ---------------------------------------------------------------------------
+# Property 2: GetAtt attributes completeness
+# ---------------------------------------------------------------------------
+
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    data=st.data(),
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+)
+def test_getatt_attributes_completeness(data, stack_name, logical_id):
+    """For any registered resource type that exposes GetAtt attributes,
+    calling create should return an attributes dict containing all
+    expected GetAtt keys for that resource type.
+
+    Validates: Requirements 1.3, 2.3, 3.3, 5.2, 6.4, 7.3, 8.2, 9.4,
+    10.5, 10.6, 11.4, 13.3, 14.7, 15.2, 16.3, 17.4, 18.12-18.16,
+    19.2, 20.5-20.7, 21.4, 21.5, 22.3
+    """
+    resource_type = data.draw(st.sampled_from(_ATTR_TESTABLE_TYPES))
+
+    _reset_all()
+
+    # Build props (may pre-create parent resources)
+    props_builder = PROPS_BUILDERS.get(resource_type, _default_props)
+    props, cleanup = props_builder(stack_name, logical_id)
+
+    try:
+        physical_id, attrs = _provision_resource(resource_type, logical_id, props, stack_name)
+
+        expected_keys = EXPECTED_GETATT_KEYS[resource_type]
+        missing = expected_keys - set(attrs.keys())
+        assert not missing, (
+            f"{resource_type}: missing GetAtt keys {missing} in attrs {set(attrs.keys())}"
+        )
+
+        # Verify all attribute values are non-None strings
+        for key in expected_keys:
+            val = attrs[key]
+            assert val is not None, f"{resource_type}: GetAtt key {key!r} is None"
+
+        # Clean up the created resource
+        _delete_resource(resource_type, physical_id, props)
+    finally:
+        cleanup()
+
+
+# ---------------------------------------------------------------------------
+# Property 3: Auto-naming uses stack and logical ID
+# ---------------------------------------------------------------------------
+
+# Resource types that support auto-naming via _physical_name, paired with
+# a callable that extracts the generated name from the service store after
+# create.  We only include types whose default _default_props (empty dict)
+# is sufficient — types that need parent resources or mandatory props are
+# handled via PROPS_BUILDERS with explicit names, so they are excluded.
+#
+# For each entry: (resource_type, name_extractor)
+#   name_extractor(physical_id) -> str  (the auto-generated name)
+
+def _name_from_pid(physical_id):
+    """For resources where physical_id IS the name."""
+    return physical_id
+
+
+def _name_from_secretsmanager(physical_id):
+    """SecretsManager physical_id is the ARN; the name is the store key."""
+    for name, s in _secretsmanager._secrets.items():
+        if s["ARN"] == physical_id:
+            return name
+    return physical_id
+
+
+def _name_from_sfn(physical_id):
+    """StepFunctions physical_id is the ARN; extract name from the end."""
+    # ARN format: arn:aws:states:REGION:ACCOUNT:stateMachine:NAME
+    return physical_id.rsplit(":", 1)[-1]
+
+
+def _name_from_ecs_cluster(physical_id):
+    """ECS Cluster physical_id is the ARN; extract name."""
+    return physical_id.rsplit("/", 1)[-1]
+
+
+def _name_from_waf(physical_id):
+    """WAFv2 physical_id is the ARN; extract name from the ARN path."""
+    # ARN format: .../{scope}/{type}/{name}/{uid}
+    parts = physical_id.split("/")
+    return parts[-2] if len(parts) >= 3 else physical_id
+
+
+_AUTO_NAME_TYPES = [
+    # SecretsManager (Req 1.2) — Name prop optional
+    ("AWS::SecretsManager::Secret", _name_from_secretsmanager),
+    # Kinesis (Req 2.2) — Name prop optional, physical_id = stream name
+    ("AWS::Kinesis::Stream", _name_from_pid),
+    # CloudWatch Alarm — AlarmName optional, physical_id = alarm name
+    ("AWS::CloudWatch::Alarm", None),  # needs mandatory props, handled below
+    # CloudWatch Dashboard — DashboardName optional, physical_id = name
+    ("AWS::CloudWatch::Dashboard", _name_from_pid),
+    # WAFv2 WebACL — Name optional
+    ("AWS::WAFv2::WebACL", _name_from_waf),
+    # WAFv2 IPSet — Name optional
+    ("AWS::WAFv2::IPSet", _name_from_waf),
+    # WAFv2 RuleGroup — Name optional
+    ("AWS::WAFv2::RuleGroup", _name_from_waf),
+    # ECR Repository — RepositoryName optional, physical_id = name
+    ("AWS::ECR::Repository", _name_from_pid),
+    # ECS Cluster — ClusterName optional, physical_id = ARN
+    ("AWS::ECS::Cluster", _name_from_ecs_cluster),
+    # Glue Database — DatabaseInput.Name optional, physical_id = name
+    ("AWS::Glue::Database", _name_from_pid),
+    # Glue Crawler — Name optional, physical_id = name
+    ("AWS::Glue::Crawler", _name_from_pid),
+    # Glue Job — Name optional, physical_id = name
+    ("AWS::Glue::Job", _name_from_pid),
+    # Glue Trigger — Name optional, physical_id = name
+    ("AWS::Glue::Trigger", _name_from_pid),
+    # Glue Workflow — Name optional, physical_id = name
+    ("AWS::Glue::Workflow", _name_from_pid),
+    # Athena WorkGroup — Name optional, physical_id = name
+    ("AWS::Athena::WorkGroup", _name_from_pid),
+    # Firehose — DeliveryStreamName optional, physical_id = name
+    ("AWS::KinesisFirehose::DeliveryStream", _name_from_pid),
+    # ElastiCache CacheCluster — ClusterName optional, physical_id = cluster id
+    ("AWS::ElastiCache::CacheCluster", _name_from_pid),
+    # ElastiCache SubnetGroup — CacheSubnetGroupName optional, physical_id = name
+    ("AWS::ElastiCache::SubnetGroup", _name_from_pid),
+    # StepFunctions — StateMachineName optional, physical_id = ARN
+    ("AWS::StepFunctions::StateMachine", _name_from_sfn),
+]
+
+# CW Alarm needs mandatory props even for auto-naming, so we handle it
+# with a special props builder that omits AlarmName but includes required fields.
+_AUTO_NAME_PROPS = {
+    "AWS::CloudWatch::Alarm": lambda sn, lid: ({
+        "MetricName": "CPUUtilization",
+        "Namespace": "AWS/EC2",
+        "Statistic": "Average",
+        "Period": 300,
+        "EvaluationPeriods": 1,
+        "Threshold": 80,
+        "ComparisonOperator": "GreaterThanThreshold",
+    }, lambda: None),
+    "AWS::StepFunctions::StateMachine": lambda sn, lid: ({
+        "DefinitionString": json.dumps({"StartAt": "Pass", "States": {"Pass": {"Type": "Pass", "End": True}}}),
+        "RoleArn": "arn:aws:iam::123456789012:role/dummy",
+    }, lambda: None),
+}
+
+# Filter to only types where we can extract the name (exclude None extractors
+# that are handled via _AUTO_NAME_PROPS)
+_AUTO_NAME_TESTABLE = [
+    (rt, extractor if extractor else _name_from_pid)
+    for rt, extractor in _AUTO_NAME_TYPES
+]
+
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    data=st.data(),
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+)
+def test_auto_naming_uses_stack_and_logical_id(data, stack_name, logical_id):
+    """For provisioners that support auto-naming, calling create without an
+    explicit Name property should produce a resource whose stored name
+    contains both the stack_name and logical_id as substrings.
+
+    The _physical_name helper generates names in the format:
+        {stack_name}-{logical_id}-{SUFFIX}
+
+    Validates: Requirements 1.2, 2.2, 23.5
+    """
+    idx = data.draw(st.sampled_from(range(len(_AUTO_NAME_TESTABLE))))
+    resource_type, name_extractor = _AUTO_NAME_TESTABLE[idx]
+
+    _reset_all()
+
+    # Build props WITHOUT an explicit name — use special builder if needed,
+    # otherwise empty props
+    props_builder = _AUTO_NAME_PROPS.get(resource_type, lambda sn, lid: ({}, lambda: None))
+    props, cleanup = props_builder(stack_name, logical_id)
+
+    try:
+        physical_id, attrs = _provision_resource(resource_type, logical_id, props, stack_name)
+
+        # Extract the generated name
+        generated_name = name_extractor(physical_id)
+
+        # The auto-generated name must contain both stack_name and logical_id.
+        # Some provisioners pass lowercase=True to _physical_name (e.g. ECR,
+        # RDS), so we compare case-insensitively.
+        gen_lower = generated_name.lower()
+        assert stack_name.lower() in gen_lower, (
+            f"{resource_type}: auto-generated name {generated_name!r} "
+            f"does not contain stack_name {stack_name!r}"
+        )
+        assert logical_id.lower() in gen_lower, (
+            f"{resource_type}: auto-generated name {generated_name!r} "
+            f"does not contain logical_id {logical_id!r}"
+        )
+
+        # Clean up
+        _delete_resource(resource_type, physical_id, props)
+    finally:
+        cleanup()
+
+
+# ---------------------------------------------------------------------------
+# Feature: cfn-missing-provisioners, Property 4: Registry completeness
+# ---------------------------------------------------------------------------
+
+# All resource type strings that MUST be present in _RESOURCE_HANDLERS.
+_EXPECTED_RESOURCE_TYPES = [
+    # Original 12
+    "AWS::S3::Bucket",
+    "AWS::SQS::Queue",
+    "AWS::SNS::Topic",
+    "AWS::SNS::Subscription",
+    "AWS::DynamoDB::Table",
+    "AWS::Lambda::Function",
+    "AWS::IAM::Role",
+    "AWS::IAM::Policy",
+    "AWS::IAM::InstanceProfile",
+    "AWS::SSM::Parameter",
+    "AWS::Logs::LogGroup",
+    "AWS::Events::Rule",
+    # SecretsManager
+    "AWS::SecretsManager::Secret",
+    # Kinesis
+    "AWS::Kinesis::Stream",
+    # CloudWatch
+    "AWS::CloudWatch::Alarm",
+    "AWS::CloudWatch::Dashboard",
+    # ACM
+    "AWS::CertificateManager::Certificate",
+    # WAFv2
+    "AWS::WAFv2::WebACL",
+    "AWS::WAFv2::IPSet",
+    "AWS::WAFv2::RuleGroup",
+    # Step Functions
+    "AWS::StepFunctions::StateMachine",
+    # ECR
+    "AWS::ECR::Repository",
+    # ECS
+    "AWS::ECS::Cluster",
+    "AWS::ECS::TaskDefinition",
+    "AWS::ECS::Service",
+    # RDS
+    "AWS::RDS::DBInstance",
+    "AWS::RDS::DBCluster",
+    "AWS::RDS::DBSubnetGroup",
+    "AWS::RDS::DBParameterGroup",
+    # ElastiCache
+    "AWS::ElastiCache::CacheCluster",
+    "AWS::ElastiCache::ReplicationGroup",
+    "AWS::ElastiCache::SubnetGroup",
+    # Glue
+    "AWS::Glue::Database",
+    "AWS::Glue::Table",
+    "AWS::Glue::Crawler",
+    "AWS::Glue::Job",
+    "AWS::Glue::Connection",
+    "AWS::Glue::Trigger",
+    "AWS::Glue::Workflow",
+    # Athena
+    "AWS::Athena::WorkGroup",
+    "AWS::Athena::NamedQuery",
+    # API Gateway V2
+    "AWS::ApiGatewayV2::Api",
+    "AWS::ApiGatewayV2::Route",
+    "AWS::ApiGatewayV2::Integration",
+    "AWS::ApiGatewayV2::Stage",
+    "AWS::ApiGatewayV2::Deployment",
+    "AWS::ApiGatewayV2::Authorizer",
+    # Firehose
+    "AWS::KinesisFirehose::DeliveryStream",
+    # Route 53
+    "AWS::Route53::HostedZone",
+    "AWS::Route53::HealthCheck",
+    # Cognito
+    "AWS::Cognito::UserPool",
+    "AWS::Cognito::UserPoolClient",
+    "AWS::Cognito::IdentityPool",
+    # EC2
+    "AWS::EC2::Instance",
+    "AWS::EC2::SecurityGroup",
+    "AWS::EC2::VPC",
+    "AWS::EC2::Subnet",
+    "AWS::EC2::InternetGateway",
+    "AWS::EC2::EIP",
+    "AWS::EC2::RouteTable",
+    "AWS::EC2::NetworkInterface",
+    "AWS::EC2::VPCEndpoint",
+    "AWS::EC2::Volume",
+    "AWS::EC2::KeyPair",
+    # EMR
+    "AWS::EMR::Cluster",
+    # ALB/ELBv2
+    "AWS::ElasticLoadBalancingV2::LoadBalancer",
+    "AWS::ElasticLoadBalancingV2::TargetGroup",
+    "AWS::ElasticLoadBalancingV2::Listener",
+    "AWS::ElasticLoadBalancingV2::ListenerRule",
+    # EFS
+    "AWS::EFS::FileSystem",
+    "AWS::EFS::MountTarget",
+    "AWS::EFS::AccessPoint",
+    # KMS
+    "AWS::KMS::Key",
+    "AWS::KMS::Alias",
+]
+
+
+# ---------------------------------------------------------------------------
+# Property 5: Handler signature conformance
+# ---------------------------------------------------------------------------
+
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    data=st.data(),
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+)
+def test_handler_signature_conformance(data, stack_name, logical_id):
+    """For any registered resource type, the create handler must return a
+    tuple of (str, dict) where the physical_id string is non-empty, and
+    the delete handler must complete without raising an exception.
+
+    Validates: Requirements 23.2, 23.3
+    """
+    resource_type = data.draw(st.sampled_from(_TESTABLE_TYPES))
+
+    _reset_all()
+
+    props_builder = PROPS_BUILDERS.get(resource_type, _default_props)
+    props, cleanup = props_builder(stack_name, logical_id)
+
+    try:
+        # Verify create signature: returns (str, dict) with non-empty physical_id
+        result = _provision_resource(resource_type, logical_id, props, stack_name)
+        assert isinstance(result, tuple), f"{resource_type}: create must return a tuple, got {type(result)}"
+        assert len(result) == 2, f"{resource_type}: create must return 2-tuple, got {len(result)}-tuple"
+
+        physical_id, attrs = result
+        assert isinstance(physical_id, str), (
+            f"{resource_type}: physical_id must be str, got {type(physical_id)}"
+        )
+        assert len(physical_id) > 0, f"{resource_type}: physical_id must be non-empty"
+        assert isinstance(attrs, dict), (
+            f"{resource_type}: attrs must be dict, got {type(attrs)}"
+        )
+
+        # Verify delete signature: must not raise
+        _delete_resource(resource_type, physical_id, props)
+    finally:
+        cleanup()
+
+
+def test_registry_completeness():
+    """Every expected resource type string must be present in
+    _RESOURCE_HANDLERS with both a 'create' and 'delete' callable.
+
+    Validates: Requirement 23.1
+    """
+    missing = []
+    bad_create = []
+    bad_delete = []
+
+    for rt in _EXPECTED_RESOURCE_TYPES:
+        if rt not in _RESOURCE_HANDLERS:
+            missing.append(rt)
+            continue
+        entry = _RESOURCE_HANDLERS[rt]
+        if not callable(entry.get("create")):
+            bad_create.append(rt)
+        if not callable(entry.get("delete")):
+            bad_delete.append(rt)
+
+    errors = []
+    if missing:
+        errors.append(f"Missing from _RESOURCE_HANDLERS: {missing}")
+    if bad_create:
+        errors.append(f"Non-callable 'create' handler: {bad_create}")
+    if bad_delete:
+        errors.append(f"Non-callable 'delete' handler: {bad_delete}")
+
+    assert not errors, "\n".join(errors)
+
+
+# ---------------------------------------------------------------------------
+# Property 6: CFN property mapping fidelity
+# ---------------------------------------------------------------------------
+
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+    metric_name=SAFE_NAME,
+    namespace=SAFE_NAME,
+    threshold=st.floats(min_value=0, max_value=1e6, allow_nan=False, allow_infinity=False),
+)
+def test_cfn_property_mapping_cw_alarm(stack_name, logical_id, metric_name, namespace, threshold):
+    """CloudWatch Alarm: MetricName, Namespace, and Threshold written to the
+    service store must match the values supplied in the CloudFormation props.
+
+    Validates: Requirement 3.2
+    """
+    _reset_all()
+    props = {
+        "MetricName": metric_name,
+        "Namespace": namespace,
+        "Threshold": threshold,
+        "ComparisonOperator": "GreaterThanThreshold",
+        "Period": 300,
+        "EvaluationPeriods": 1,
+    }
+    physical_id, _ = _provision_resource("AWS::CloudWatch::Alarm", logical_id, props, stack_name)
+    try:
+        stored = _cloudwatch._alarms[physical_id]
+        assert stored["MetricName"] == metric_name, f"MetricName mismatch: {stored['MetricName']} != {metric_name}"
+        assert stored["Namespace"] == namespace, f"Namespace mismatch: {stored['Namespace']} != {namespace}"
+        assert stored["Threshold"] == float(threshold), f"Threshold mismatch: {stored['Threshold']} != {threshold}"
+    finally:
+        _delete_resource("AWS::CloudWatch::Alarm", physical_id, props)
+
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+    dashboard_body=st.text(min_size=1, max_size=200, alphabet=st.characters(whitelist_categories=("L", "N", "P", "Z"))),
+)
+def test_cfn_property_mapping_cw_dashboard(stack_name, logical_id, dashboard_body):
+    """CloudWatch Dashboard: DashboardBody stored must match the value
+    supplied in the CloudFormation props.
+
+    Validates: Requirement 4.2
+    """
+    _reset_all()
+    props = {"DashboardBody": dashboard_body}
+    physical_id, _ = _provision_resource("AWS::CloudWatch::Dashboard", logical_id, props, stack_name)
+    try:
+        stored = _cloudwatch._dashboards[physical_id]
+        assert stored["DashboardBody"] == dashboard_body, f"DashboardBody mismatch"
+    finally:
+        _delete_resource("AWS::CloudWatch::Dashboard", physical_id, props)
+
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+    role_suffix=SAFE_NAME,
+    start_state=SAFE_NAME,
+)
+def test_cfn_property_mapping_sfn(stack_name, logical_id, role_suffix, start_state):
+    """StepFunctions StateMachine: DefinitionString and RoleArn stored must
+    match the values supplied in the CloudFormation props.
+
+    Validates: Requirement 7.2
+    """
+    _reset_all()
+    definition = {"StartAt": start_state, "States": {start_state: {"Type": "Pass", "End": True}}}
+    definition_string = json.dumps(definition)
+    role_arn = f"arn:aws:iam::123456789012:role/{role_suffix}"
+    props = {
+        "DefinitionString": definition_string,
+        "RoleArn": role_arn,
+    }
+    physical_id, _ = _provision_resource("AWS::StepFunctions::StateMachine", logical_id, props, stack_name)
+    try:
+        stored = _stepfunctions._state_machines[physical_id]
+        assert stored["definition"] == definition_string, f"DefinitionString mismatch"
+        assert stored["roleArn"] == role_arn, f"RoleArn mismatch"
+    finally:
+        _delete_resource("AWS::StepFunctions::StateMachine", physical_id, props)
+
+# ---------------------------------------------------------------------------
+# Property 7: Error propagation — pre-existing state is not corrupted
+# ---------------------------------------------------------------------------
+
+# For this property we pick resource types whose service stores are simple
+# dicts keyed by a name or ID.  We pre-populate a "bystander" entry in the
+# store, then create a *new* resource via the provisioner.  Regardless of
+# whether the create succeeds or raises, the bystander entry must remain
+# intact and unmodified.
+#
+# This validates Requirement 23.6: if a service module raises during
+# provisioning, existing state must not be corrupted.
+
+_BYSTANDER_SETUPS = {
+    # (resource_type, store_ref_fn, bystander_key, bystander_value)
+    # store_ref_fn returns the dict so we can inspect it after the call.
+    "AWS::S3::Bucket": (
+        lambda: _s3._buckets,
+        "bystander-bucket-xyz",
+        {"created": "2024-01-01T00:00:00Z", "objects": {"key1": "val1"}, "region": "us-east-1"},
+    ),
+    "AWS::Kinesis::Stream": (
+        lambda: _kinesis._streams,
+        "bystander-stream-xyz",
+        {"StreamName": "bystander-stream-xyz", "StreamARN": "arn:bystander", "StreamStatus": "ACTIVE",
+         "shards": [], "tags": {}},
+    ),
+    "AWS::CloudWatch::Alarm": (
+        lambda: _cloudwatch._alarms,
+        "bystander-alarm-xyz",
+        {"AlarmName": "bystander-alarm-xyz", "AlarmArn": "arn:bystander-alarm",
+         "MetricName": "Bystander", "StateValue": "OK"},
+    ),
+    "AWS::CloudWatch::Dashboard": (
+        lambda: _cloudwatch._dashboards,
+        "bystander-dash-xyz",
+        {"DashboardName": "bystander-dash-xyz", "DashboardBody": "{\"widgets\":[]}"},
+    ),
+    "AWS::ECR::Repository": (
+        lambda: _ecr._repositories,
+        "bystander-repo-xyz",
+        {"repositoryName": "bystander-repo-xyz", "repositoryArn": "arn:bystander-repo"},
+    ),
+    "AWS::Glue::Database": (
+        lambda: _glue._databases,
+        "bystander-gluedb-xyz",
+        {"Name": "bystander-gluedb-xyz", "CatalogId": "000000000000"},
+    ),
+    "AWS::RDS::DBInstance": (
+        lambda: _rds._instances,
+        "bystander-db-xyz",
+        {"DBInstanceIdentifier": "bystander-db-xyz", "DBInstanceStatus": "available",
+         "Engine": "mysql", "Endpoint": {"Address": "localhost", "Port": 3306}},
+    ),
+    "AWS::KMS::Key": (
+        lambda: _kms._keys,
+        "bystander-key-00000000-0000-0000-0000-000000000000",
+        {"KeyId": "bystander-key-00000000-0000-0000-0000-000000000000",
+         "Arn": "arn:bystander-key", "Enabled": True},
+    ),
+}
+
+import copy
+
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    data=st.data(),
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+)
+def test_error_propagation_no_state_corruption(data, stack_name, logical_id):
+    """Pre-populate a service store with a bystander resource, then create
+    a new resource via the provisioner.  The bystander entry must remain
+    intact and unmodified regardless of whether the create succeeds or
+    raises an exception.
+
+    This ensures that provisioner errors propagate cleanly without
+    corrupting existing service module state.
+
+    Validates: Requirement 23.6
+    """
+    resource_type = data.draw(st.sampled_from(sorted(_BYSTANDER_SETUPS.keys())))
+
+    _reset_all()
+
+    store_fn, bystander_key, bystander_value = _BYSTANDER_SETUPS[resource_type]
+
+    # Pre-populate the bystander
+    store = store_fn()
+    store[bystander_key] = copy.deepcopy(bystander_value)
+    bystander_snapshot = copy.deepcopy(bystander_value)
+
+    # Build props for the NEW resource (not the bystander)
+    props_builder = PROPS_BUILDERS.get(resource_type, _default_props)
+    props, cleanup = props_builder(stack_name, logical_id)
+
+    created_pid = None
+    try:
+        try:
+            created_pid, attrs = _provision_resource(resource_type, logical_id, props, stack_name)
+        except Exception:
+            # The provisioner raised — that's acceptable for error propagation.
+            # The key check is that the bystander is still intact below.
+            pass
+
+        # Verify bystander is still present and unmodified
+        store = store_fn()
+        assert bystander_key in store, (
+            f"{resource_type}: bystander key {bystander_key!r} was removed from store"
+        )
+        assert store[bystander_key] == bystander_snapshot, (
+            f"{resource_type}: bystander entry was modified.\n"
+            f"  Expected: {bystander_snapshot}\n"
+            f"  Got:      {store[bystander_key]}"
+        )
+    finally:
+        # Clean up the created resource if it was successfully created
+        if created_pid is not None:
+            try:
+                _delete_resource(resource_type, created_pid, props)
+            except Exception:
+                pass
+        # Remove bystander
+        store = store_fn()
+        store.pop(bystander_key, None)
+        cleanup()

@@ -404,6 +404,10 @@ class Worker:
     def kill(self):
         if self._proc and self._proc.poll() is None:
             self._proc.terminate()
+            try:
+                self._proc.wait(timeout=5)
+            except Exception:
+                self._proc.kill()
             self._proc = None
         if self._tmpdir and os.path.exists(self._tmpdir):
             shutil.rmtree(self._tmpdir, ignore_errors=True)

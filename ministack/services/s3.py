@@ -2649,7 +2649,10 @@ def _list_parts(bucket_name: str, key: str, query_params: dict):
 def _persist_object(bucket: str, key: str, obj):
     try:
         acct = get_account_id()
-        fpath = os.path.realpath(os.path.join(DATA_DIR, acct, bucket, key))
+        # S3 keys may end with '/' (folder markers). The OS cannot create a
+        # regular file whose path ends with '/', so we append a sentinel name.
+        safe_key = key + "__s3dir__" if key.endswith("/") else key
+        fpath = os.path.realpath(os.path.join(DATA_DIR, acct, bucket, safe_key))
         if not fpath.startswith(os.path.realpath(DATA_DIR)):
             logger.warning("S3 persist: path traversal blocked for %s/%s/%s", acct, bucket, key)
             return
@@ -2701,6 +2704,10 @@ def _load_persisted_data():
                                 continue
                             abs_path = os.path.join(dirpath, fname)
                             key = os.path.relpath(abs_path, bucket_path)
+                            # Reverse the __s3dir__ sentinel for keys that
+                            # originally ended with '/'
+                            if key.endswith("__s3dir__"):
+                                key = key[:-len("__s3dir__")] + "/"
                             meta_path = abs_path + ".meta.json"
                             with open(abs_path, "rb") as f:
                                 data = f.read()

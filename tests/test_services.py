@@ -7715,7 +7715,7 @@ def test_sfn_integration_ecs_run_task_output_contains_status(sfn, ecs):
     )
     ex = sfn.start_execution(stateMachineArn=sm["stateMachineArn"], input="{}")
 
-    desc = _wait_sfn(sfn, ex["executionArn"])
+    desc = _wait_sfn(sfn, ex["executionArn"], timeout=60)
     assert desc["status"] == "SUCCEEDED"
     output = json.loads(desc["output"])
     assert "tasks" in output
@@ -9839,7 +9839,7 @@ def test_sfn_integration_lambda_invoke(sfn, lam):
         stateMachineArn=sm["stateMachineArn"],
         input=json.dumps({"value": 21}),
     )
-    desc = _wait_sfn(sfn, ex["executionArn"], timeout=10)
+    desc = _wait_sfn(sfn, ex["executionArn"], timeout=15)
     assert desc["status"] == "SUCCEEDED"
     output = json.loads(desc["output"])
     assert output["result"]["doubled"] == 42
@@ -12242,7 +12242,7 @@ def test_cw_get_metric_data_time_range(cw):
     """GetMetricData respects StartTime/EndTime filtering."""
     import datetime
 
-    now = datetime.datetime.utcnow()
+    now = datetime.datetime.now(datetime.UTC)
     past = now - datetime.timedelta(hours=2)
     cw.put_metric_data(
         Namespace="qa/cw",

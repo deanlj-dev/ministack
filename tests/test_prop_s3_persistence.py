@@ -85,13 +85,14 @@ def test_s3_persist_path_includes_account_id(acct_a, acct_b, bucket, key, body_a
                 account_context.reset(token_b)
 
             # Verify account A's file is under {tmpdir}/{acct_a}/{bucket}/{key}
-            path_a = os.path.join(tmpdir, acct_a, bucket, key)
+            safe_key = key + "__s3dir__" if key.endswith("/") else key
+            path_a = os.path.join(tmpdir, acct_a, bucket, safe_key)
             assert os.path.exists(path_a), f"Expected file at {path_a}"
             with open(path_a, "rb") as f:
                 assert f.read() == body_a
 
             # Verify account B's file is under {tmpdir}/{acct_b}/{bucket}/{key}
-            path_b = os.path.join(tmpdir, acct_b, bucket, key)
+            path_b = os.path.join(tmpdir, acct_b, bucket, safe_key)
             assert os.path.exists(path_b), f"Expected file at {path_b}"
             with open(path_b, "rb") as f:
                 assert f.read() == body_b
@@ -135,7 +136,8 @@ def test_s3_persist_path_structure(acct, bucket, key, body):
                 account_context.reset(token)
 
             # The file must exist at {tmpdir}/{acct}/{bucket}/{key}
-            expected = os.path.join(tmpdir, acct, bucket, key)
+            safe_key = key + "__s3dir__" if key.endswith("/") else key
+            expected = os.path.join(tmpdir, acct, bucket, safe_key)
             assert os.path.exists(expected), f"Expected file at {expected}"
 
             # A metadata sidecar must also exist
