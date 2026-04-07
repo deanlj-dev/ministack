@@ -15782,6 +15782,15 @@ def _wait_stack(cfn, name, timeout=10):
     raise TimeoutError(f"Stack {name} stuck at {status}")
 
 
+def _ensure_stack_deleted(cfn, name):
+    """Delete a stack if it exists and wait for completion. Idempotent."""
+    try:
+        cfn.delete_stack(StackName=name)
+        _wait_stack(cfn, name)
+    except Exception:
+        pass
+
+
 def test_cfn_create_describe_delete_stack(cfn, s3):
     template = {
         "AWSTemplateFormatVersion": "2010-09-09",
@@ -15856,11 +15865,15 @@ def test_cfn_intrinsic_ref_getatt(cfn, ssm):
             },
         },
     }
+    _ensure_stack_deleted(cfn, "cfn-t03")
     cfn.create_stack(StackName="cfn-t03", TemplateBody=json.dumps(template))
     _wait_stack(cfn, "cfn-t03")
 
     val = ssm.get_parameter(Name="cfn-t03-param")["Parameter"]["Value"]
     assert val.startswith("arn:aws:sqs:")
+
+    cfn.delete_stack(StackName="cfn-t03")
+    _wait_stack(cfn, "cfn-t03")
 
 
 def test_cfn_conditions(cfn, s3):
@@ -16224,6 +16237,7 @@ def test_cfn_update_rollback_on_failure(cfn, s3):
             },
         },
     }
+    _ensure_stack_deleted(cfn, "cfn-t18")
     cfn.create_stack(StackName="cfn-t18", TemplateBody=json.dumps(template_v1))
     _wait_stack(cfn, "cfn-t18")
 
@@ -16245,6 +16259,9 @@ def test_cfn_update_rollback_on_failure(cfn, s3):
     assert stack["StackStatus"] == "UPDATE_ROLLBACK_COMPLETE"
 
     s3.head_bucket(Bucket="cfn-t18-orig")
+
+    cfn.delete_stack(StackName="cfn-t18")
+    _wait_stack(cfn, "cfn-t18")
 
 
 # ========== EC2 — DescribeInstanceAttribute / DescribeInstanceTypes ==========
@@ -16560,6 +16577,7 @@ def test_cfn_auto_name_sqs_follows_aws_pattern(cfn, sqs):
             "QueueName": {"Value": {"Fn::GetAtt": ["MyQueue", "QueueName"]}},
         },
     }
+    _ensure_stack_deleted(cfn, "cfn-autoname-sqs")
     cfn.create_stack(StackName="cfn-autoname-sqs", TemplateBody=json.dumps(template))
     stack = _wait_stack(cfn, "cfn-autoname-sqs")
     assert stack["StackStatus"] == "CREATE_COMPLETE"
@@ -16617,6 +16635,7 @@ def test_cfn_explicit_name_not_overridden(cfn, s3):
             "BucketName": {"Value": {"Ref": "MyBucket"}},
         },
     }
+    _ensure_stack_deleted(cfn, "cfn-explicit-name")
     cfn.create_stack(StackName="cfn-explicit-name", TemplateBody=json.dumps(template))
     stack = _wait_stack(cfn, "cfn-explicit-name")
     assert stack["StackStatus"] == "CREATE_COMPLETE"
