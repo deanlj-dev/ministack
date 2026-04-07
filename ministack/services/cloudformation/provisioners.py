@@ -15,6 +15,7 @@ from collections import defaultdict
 import ministack.services.acm as _acm
 import ministack.services.alb as _alb
 import ministack.services.apigateway as _apigateway
+import ministack.services.apigateway_v1 as _apigw1
 import ministack.services.athena as _athena
 import ministack.services.cloudwatch as _cloudwatch
 import ministack.services.cloudwatch_logs as _cw_logs
@@ -2558,6 +2559,232 @@ def _kms_alias_delete(physical_id, props):
     _kms._aliases.pop(physical_id, None)
 
 
+# --- SQS QueuePolicy ---
+
+def _sqs_qp_create(logical_id, props, stack_name):
+    policy_str = json.dumps(props["PolicyDocument"])
+    for queue_url in props.get("Queues", []):
+        q = _sqs._queues.get(queue_url)
+        if q:
+            q["attributes"]["Policy"] = policy_str
+    return _physical_name(stack_name, logical_id), {}
+
+
+def _sqs_qp_delete(physical_id, props):
+    for queue_url in props.get("Queues", []):
+        q = _sqs._queues.get(queue_url)
+        if q:
+            q["attributes"].pop("Policy", None)
+
+
+# --- WAFv2 WebACLAssociation ---
+
+def _wafv2_assoc_create(logical_id, props, stack_name):
+    resource_arn = props["ResourceArn"]
+    web_acl_arn = props["WebACLArn"]
+    _waf._associations[resource_arn] = web_acl_arn
+    return _physical_name(stack_name, logical_id), {}
+
+
+def _wafv2_assoc_delete(physical_id, props):
+    resource_arn = props.get("ResourceArn", "")
+    _waf._associations.pop(resource_arn, None)
+
+
+# --- S3 BucketPolicy ---
+
+def _s3_bp_create(logical_id, props, stack_name):
+    bucket_name = props["Bucket"]
+    _s3._bucket_policies[bucket_name] = json.dumps(props["PolicyDocument"])
+    return bucket_name, {}
+
+
+def _s3_bp_delete(physical_id, props):
+    _s3._bucket_policies.pop(physical_id, None)
+
+
+# --- API Gateway v1: RestApi ---
+
+def _apigw1_restapi_create(logical_id, props, stack_name):
+    name = props.get("Name") or _physical_name(stack_name, logical_id)
+    data = {"name": name}
+    for k in ("description", "version", "binaryMediaTypes", "minimumCompressionSize",
+              "apiKeySource", "endpointConfiguration", "policy", "tags"):
+        if k in props:
+            data[k] = props[k]
+    status, _hdrs, body = _apigw1._create_rest_api(data)
+    resp = json.loads(body)
+    api_id = resp["id"]
+    # Find the root resource ID
+    root_id = ""
+    for rid, res in _apigw1._resources.get(api_id, {}).items():
+        if res.get("path") == "/":
+            root_id = rid
+            break
+    return api_id, {"RootResourceId": root_id}
+
+
+def _apigw1_restapi_delete(physical_id, props):
+    _apigw1._delete_rest_api(physical_id)
+
+
+# --- API Gateway v1: Resource ---
+
+def _apigw1_resource_create(logical_id, props, stack_name):
+    api_id = props["RestApiId"]
+    parent_id = props["ParentId"]
+    status, _hdrs, body = _apigw1._create_resource(api_id, parent_id, {"pathPart": props["PathPart"]})
+    resp = json.loads(body)
+    return resp["id"], {}
+
+
+def _apigw1_resource_delete(physical_id, props):
+    api_id = props.get("RestApiId", "")
+    _apigw1._delete_resource(api_id, physical_id)
+
+
+# --- API Gateway v1: Method ---
+
+def _apigw1_method_create(logical_id, props, stack_name):
+    api_id = props["RestApiId"]
+    resource_id = props["ResourceId"]
+    http_method = props["HttpMethod"]
+    method_data = {}
+    for k in ("authorizationType", "AuthorizationType", "authorizerId", "AuthorizerId",
+              "apiKeyRequired", "ApiKeyRequired", "operationName", "OperationName",
+              "requestParameters", "RequestParameters", "requestModels", "RequestModels"):
+        if k in props:
+            method_data[k[0].lower() + k[1:]] = props[k]
+    _apigw1._put_method(api_id, resource_id, http_method, method_data)
+    integration = props.get("Integration")
+    if integration:
+        int_data = {}
+        for k, v in integration.items():
+            int_data[k[0].lower() + k[1:]] = v
+        _apigw1._put_integration(api_id, resource_id, http_method, int_data)
+    physical_id = f"{api_id}/{resource_id}/{http_method}"
+    return physical_id, {}
+
+
+def _apigw1_method_delete(physical_id, props):
+    api_id = props.get("RestApiId", "")
+    resource_id = props.get("ResourceId", "")
+    http_method = props.get("HttpMethod", "")
+    _apigw1._delete_method(api_id, resource_id, http_method)
+
+
+# --- API Gateway v1: Deployment ---
+
+def _apigw1_deployment_create(logical_id, props, stack_name):
+    api_id = props["RestApiId"]
+    data = {}
+    for k in ("description", "stageName", "stageDescription", "variables"):
+        if k in props:
+            data[k] = props[k]
+    status, _hdrs, body = _apigw1._create_deployment(api_id, data)
+    resp = json.loads(body)
+    return resp["id"], {}
+
+
+def _apigw1_deployment_delete(physical_id, props):
+    api_id = props.get("RestApiId", "")
+    _apigw1._delete_deployment(api_id, physical_id)
+
+
+# --- API Gateway v1: Stage ---
+
+def _apigw1_stage_create(logical_id, props, stack_name):
+    api_id = props["RestApiId"]
+    data = {"stageName": props["StageName"], "deploymentId": props.get("DeploymentId", "")}
+    for k in ("description", "variables", "methodSettings", "accessLogSettings",
+              "cacheClusterEnabled", "cacheClusterSize", "tracingEnabled", "tags",
+              "documentationVersion"):
+        if k in props:
+            data[k] = props[k]
+    status, _hdrs, body = _apigw1._create_stage(api_id, data)
+    resp = json.loads(body)
+    stage_name = resp["stageName"]
+    return f"{api_id}/{stage_name}", {}
+
+
+def _apigw1_stage_delete(physical_id, props):
+    parts = physical_id.split("/", 1)
+    api_id = parts[0]
+    stage_name = parts[1] if len(parts) > 1 else ""
+    _apigw1._delete_stage(api_id, stage_name)
+
+
+# --- API Gateway v1: ApiKey ---
+
+def _apigw1_apikey_create(logical_id, props, stack_name):
+    data = {}
+    for k in ("name", "description", "enabled", "stageKeys", "tags"):
+        if k in props:
+            data[k] = props[k]
+    if "Name" in props:
+        data["name"] = props["Name"]
+    if "Enabled" in props:
+        data["enabled"] = props["Enabled"]
+    if "Description" in props:
+        data["description"] = props["Description"]
+    if "StageKeys" in props:
+        data["stageKeys"] = props["StageKeys"]
+    if not data.get("name"):
+        data["name"] = _physical_name(stack_name, logical_id)
+    status, _hdrs, body = _apigw1._create_api_key(data)
+    resp = json.loads(body)
+    key_id = resp["id"]
+    return key_id, {"APIKeyId": key_id}
+
+
+def _apigw1_apikey_delete(physical_id, props):
+    _apigw1._delete_api_key(physical_id)
+
+
+# --- API Gateway v1: UsagePlan ---
+
+def _apigw1_usageplan_create(logical_id, props, stack_name):
+    data = {}
+    for k in ("description", "apiStages", "throttle", "quota", "tags"):
+        if k in props:
+            data[k] = props[k]
+    if "Description" in props:
+        data["description"] = props["Description"]
+    if "ApiStages" in props:
+        data["apiStages"] = props["ApiStages"]
+    if "Throttle" in props:
+        data["throttle"] = props["Throttle"]
+    if "Quota" in props:
+        data["quota"] = props["Quota"]
+    data["name"] = props.get("UsagePlanName") or props.get("name") or _physical_name(stack_name, logical_id)
+    status, _hdrs, body = _apigw1._create_usage_plan(data)
+    resp = json.loads(body)
+    plan_id = resp["id"]
+    return plan_id, {"Id": plan_id}
+
+
+def _apigw1_usageplan_delete(physical_id, props):
+    _apigw1._delete_usage_plan(physical_id)
+
+
+# --- API Gateway v1: UsagePlanKey ---
+
+def _apigw1_upkey_create(logical_id, props, stack_name):
+    plan_id = props["UsagePlanId"]
+    data = {"keyId": props["KeyId"], "keyType": props.get("KeyType", "API_KEY")}
+    status, _hdrs, body = _apigw1._create_usage_plan_key(plan_id, data)
+    resp = json.loads(body)
+    key_id = resp["id"]
+    return f"{plan_id}/{key_id}", {}
+
+
+def _apigw1_upkey_delete(physical_id, props):
+    parts = physical_id.split("/", 1)
+    plan_id = parts[0]
+    key_id = parts[1] if len(parts) > 1 else ""
+    _apigw1._delete_usage_plan_key(plan_id, key_id)
+
+
 # ===========================================================================
 # Resource Handler Registry
 # ===========================================================================
@@ -2649,4 +2876,17 @@ _RESOURCE_HANDLERS = {
     # KMS
     "AWS::KMS::Key": {"create": _kms_key_create, "delete": _kms_key_delete},
     "AWS::KMS::Alias": {"create": _kms_alias_create, "delete": _kms_alias_delete},
+    # SQS QueuePolicy / S3 BucketPolicy / WAFv2 WebACLAssociation
+    "AWS::SQS::QueuePolicy": {"create": _sqs_qp_create, "delete": _sqs_qp_delete},
+    "AWS::WAFv2::WebACLAssociation": {"create": _wafv2_assoc_create, "delete": _wafv2_assoc_delete},
+    "AWS::S3::BucketPolicy": {"create": _s3_bp_create, "delete": _s3_bp_delete},
+    # API Gateway V1
+    "AWS::ApiGateway::RestApi": {"create": _apigw1_restapi_create, "delete": _apigw1_restapi_delete},
+    "AWS::ApiGateway::Resource": {"create": _apigw1_resource_create, "delete": _apigw1_resource_delete},
+    "AWS::ApiGateway::Method": {"create": _apigw1_method_create, "delete": _apigw1_method_delete},
+    "AWS::ApiGateway::Deployment": {"create": _apigw1_deployment_create, "delete": _apigw1_deployment_delete},
+    "AWS::ApiGateway::Stage": {"create": _apigw1_stage_create, "delete": _apigw1_stage_delete},
+    "AWS::ApiGateway::ApiKey": {"create": _apigw1_apikey_create, "delete": _apigw1_apikey_delete},
+    "AWS::ApiGateway::UsagePlan": {"create": _apigw1_usageplan_create, "delete": _apigw1_usageplan_delete},
+    "AWS::ApiGateway::UsagePlanKey": {"create": _apigw1_upkey_create, "delete": _apigw1_upkey_delete},
 }

@@ -37,6 +37,7 @@ import ministack.services.elasticache as _elasticache
 import ministack.services.glue as _glue
 import ministack.services.athena as _athena
 import ministack.services.apigateway as _apigateway
+import ministack.services.apigateway_v1 as _apigw1
 import ministack.services.firehose as _firehose
 import ministack.services.route53 as _route53
 import ministack.services.cognito as _cognito
@@ -232,6 +233,66 @@ def _build_store_checkers():
     # KMS — keyed by key_id/alias_name (= physical_id)
     checkers["AWS::KMS::Key"] = _keyed_by_pid(_kms._keys)
     checkers["AWS::KMS::Alias"] = _keyed_by_pid(_kms._aliases)
+
+    # SQS QueuePolicy — physical_id is generated name, check that at least one queue has Policy set
+    checkers["AWS::SQS::QueuePolicy"] = (
+        lambda pid, props: any(
+            "Policy" in _sqs._queues.get(q, {}).get("attributes", {})
+            for q in props.get("Queues", [])
+        ),
+        lambda pid, props: all(
+            "Policy" not in _sqs._queues.get(q, {}).get("attributes", {})
+            for q in props.get("Queues", [])
+        ),
+    )
+    # WAFv2 WebACLAssociation — keyed by ResourceArn in _waf._associations
+    checkers["AWS::WAFv2::WebACLAssociation"] = (
+        lambda pid, props: props.get("ResourceArn", "") in _waf._associations,
+        lambda pid, props: props.get("ResourceArn", "") not in _waf._associations,
+    )
+    # S3 BucketPolicy — physical_id is bucket name, keyed in _s3._bucket_policies
+    checkers["AWS::S3::BucketPolicy"] = _keyed_by_pid(_s3._bucket_policies)
+    # API Gateway V1 — RestApi keyed by api_id (= physical_id)
+    checkers["AWS::ApiGateway::RestApi"] = _keyed_by_pid(_apigw1._rest_apis)
+    # API Gateway V1 — Resource is nested: _resources[api_id][resource_id]
+    checkers["AWS::ApiGateway::Resource"] = _nested_key(_apigw1._resources)
+    # API Gateway V1 — Method stored inside resource's resourceMethods dict
+    checkers["AWS::ApiGateway::Method"] = (
+        lambda pid, props: any(
+            props.get("HttpMethod", "") in res.get("resourceMethods", {})
+            for res_map in _apigw1._resources.values()
+            for res in res_map.values()
+            if res.get("id") == props.get("ResourceId", "")
+        ),
+        lambda pid, props: all(
+            props.get("HttpMethod", "") not in res.get("resourceMethods", {})
+            for res_map in _apigw1._resources.values()
+            for res in res_map.values()
+            if res.get("id") == props.get("ResourceId", "")
+        ),
+    )
+    # API Gateway V1 — Deployment is nested: _deployments_v1[api_id][deployment_id]
+    checkers["AWS::ApiGateway::Deployment"] = _nested_key(_apigw1._deployments_v1)
+    # API Gateway V1 — Stage is nested: _stages_v1[api_id][stage_name]
+    checkers["AWS::ApiGateway::Stage"] = (
+        lambda pid, props: any(pid.split("/", 1)[-1] in inner for inner in _apigw1._stages_v1.values()),
+        lambda pid, props: all(pid.split("/", 1)[-1] not in inner for inner in _apigw1._stages_v1.values()),
+    )
+    # API Gateway V1 — ApiKey keyed by key_id (= physical_id)
+    checkers["AWS::ApiGateway::ApiKey"] = _keyed_by_pid(_apigw1._api_keys)
+    # API Gateway V1 — UsagePlan keyed by plan_id (= physical_id)
+    checkers["AWS::ApiGateway::UsagePlan"] = _keyed_by_pid(_apigw1._usage_plans)
+    # API Gateway V1 — UsagePlanKey: physical_id is composite "plan_id/key_id"
+    checkers["AWS::ApiGateway::UsagePlanKey"] = (
+        lambda pid, props: (
+            pid.split("/", 1)[1] in _apigw1._usage_plan_keys.get(pid.split("/", 1)[0], {})
+            if "/" in pid else False
+        ),
+        lambda pid, props: (
+            pid.split("/", 1)[1] not in _apigw1._usage_plan_keys.get(pid.split("/", 1)[0], {})
+            if "/" in pid else True
+        ),
+    )
 
     return checkers
 
@@ -503,6 +564,132 @@ def _props_elasticache_rg(stack_name, logical_id):
     }, lambda: None
 
 
+def _props_sqs_qp(stack_name, logical_id):
+    """Pre-create a queue so the QueuePolicy provisioner can reference it."""
+    queue_url = f"http://localhost:4566/000000000000/q-{logical_id}"
+    _sqs._queues[queue_url] = {"attributes": {}, "messages": [], "inflight": []}
+    props = {
+        "Queues": [queue_url],
+        "PolicyDocument": {"Version": "2012-10-17", "Statement": []},
+    }
+
+    def cleanup():
+        _sqs._queues.pop(queue_url, None)
+    return props, cleanup
+
+
+def _props_wafv2_assoc(stack_name, logical_id):
+    """Provide ResourceArn and WebACLArn for the association."""
+    return {
+        "ResourceArn": f"arn:aws:elasticloadbalancing:us-east-1:000000000000:loadbalancer/app/{logical_id}/50dc6c",
+        "WebACLArn": f"arn:aws:wafv2:us-east-1:000000000000:regional/webacl/{logical_id}/uid",
+    }, lambda: None
+
+
+def _props_s3_bp(stack_name, logical_id):
+    """Pre-create a bucket so the BucketPolicy provisioner can reference it."""
+    bucket_name = f"bp-{logical_id}".lower()
+    _s3._buckets[bucket_name] = {"created": "2024-01-01T00:00:00Z", "objects": {}, "region": "us-east-1"}
+    props = {
+        "Bucket": bucket_name,
+        "PolicyDocument": {"Version": "2012-10-17", "Statement": []},
+    }
+
+    def cleanup():
+        _s3._buckets.pop(bucket_name, None)
+    return props, cleanup
+
+
+def _props_apigw1_restapi(stack_name, logical_id):
+    """RestApi needs a Name prop."""
+    return {"Name": f"api-{logical_id}"}, lambda: None
+
+
+def _props_apigw1_sub(stack_name, logical_id):
+    """Pre-create a REST API for sub-resources (Resource, Method, Deployment, Stage, UsagePlanKey)."""
+    api_data = {"name": f"test-api-{logical_id}"}
+    status, _hdrs, body = _apigw1._create_rest_api(api_data)
+    resp = json.loads(body)
+    api_id = resp["id"]
+    # Find root resource ID
+    root_id = ""
+    for rid, res in _apigw1._resources.get(api_id, {}).items():
+        if res.get("path") == "/":
+            root_id = rid
+            break
+    props = {"RestApiId": api_id, "ParentId": root_id, "PathPart": f"path{logical_id}"}
+
+    def cleanup():
+        _apigw1._delete_rest_api(api_id)
+    return props, cleanup
+
+
+def _props_apigw1_method(stack_name, logical_id):
+    """Pre-create a REST API and resource for the Method provisioner."""
+    api_data = {"name": f"test-api-m-{logical_id}"}
+    status, _hdrs, body = _apigw1._create_rest_api(api_data)
+    resp = json.loads(body)
+    api_id = resp["id"]
+    root_id = ""
+    for rid, res in _apigw1._resources.get(api_id, {}).items():
+        if res.get("path") == "/":
+            root_id = rid
+            break
+    status, _hdrs, body = _apigw1._create_resource(api_id, root_id, {"pathPart": f"m{logical_id}"})
+    res_resp = json.loads(body)
+    resource_id = res_resp["id"]
+    props = {"RestApiId": api_id, "ResourceId": resource_id, "HttpMethod": "GET"}
+
+    def cleanup():
+        _apigw1._delete_rest_api(api_id)
+    return props, cleanup
+
+
+def _props_apigw1_deployment(stack_name, logical_id):
+    """Pre-create a REST API for the Deployment provisioner."""
+    api_data = {"name": f"test-api-d-{logical_id}"}
+    status, _hdrs, body = _apigw1._create_rest_api(api_data)
+    resp = json.loads(body)
+    api_id = resp["id"]
+    props = {"RestApiId": api_id}
+
+    def cleanup():
+        _apigw1._delete_rest_api(api_id)
+    return props, cleanup
+
+
+def _props_apigw1_stage(stack_name, logical_id):
+    """Pre-create a REST API and deployment for the Stage provisioner."""
+    api_data = {"name": f"test-api-s-{logical_id}"}
+    status, _hdrs, body = _apigw1._create_rest_api(api_data)
+    resp = json.loads(body)
+    api_id = resp["id"]
+    status, _hdrs, body = _apigw1._create_deployment(api_id, {})
+    dep_resp = json.loads(body)
+    dep_id = dep_resp["id"]
+    props = {"RestApiId": api_id, "StageName": f"stg{logical_id}", "DeploymentId": dep_id}
+
+    def cleanup():
+        _apigw1._delete_rest_api(api_id)
+    return props, cleanup
+
+
+def _props_apigw1_upkey(stack_name, logical_id):
+    """Pre-create an API key and usage plan for the UsagePlanKey provisioner."""
+    status, _hdrs, body = _apigw1._create_api_key({"name": f"key-{logical_id}"})
+    key_resp = json.loads(body)
+    key_id = key_resp["id"]
+    status, _hdrs, body = _apigw1._create_usage_plan({"name": f"plan-{logical_id}"})
+    plan_resp = json.loads(body)
+    plan_id = plan_resp["id"]
+    props = {"UsagePlanId": plan_id, "KeyId": key_id, "KeyType": "API_KEY"}
+
+    def cleanup():
+        _apigw1._delete_api_key(key_id)
+        _apigw1._delete_usage_plan(plan_id)
+    return props, cleanup
+
+
 # Map resource type -> props builder
 PROPS_BUILDERS = {
     "AWS::DynamoDB::Table": _props_dynamodb,
@@ -536,6 +723,17 @@ PROPS_BUILDERS = {
     "AWS::ApiGatewayV2::Deployment": _props_apigw_sub,
     "AWS::ApiGatewayV2::Authorizer": _props_apigw_sub,
     "AWS::ElastiCache::ReplicationGroup": _props_elasticache_rg,
+    "AWS::SQS::QueuePolicy": _props_sqs_qp,
+    "AWS::WAFv2::WebACLAssociation": _props_wafv2_assoc,
+    "AWS::S3::BucketPolicy": _props_s3_bp,
+    "AWS::ApiGateway::RestApi": _props_apigw1_restapi,
+    "AWS::ApiGateway::Resource": _props_apigw1_sub,
+    "AWS::ApiGateway::Method": _props_apigw1_method,
+    "AWS::ApiGateway::Deployment": _props_apigw1_deployment,
+    "AWS::ApiGateway::Stage": _props_apigw1_stage,
+    "AWS::ApiGateway::ApiKey": _default_props,
+    "AWS::ApiGateway::UsagePlan": _default_props,
+    "AWS::ApiGateway::UsagePlanKey": _props_apigw1_upkey,
 }
 
 
@@ -549,8 +747,8 @@ _ALL_RESET_FNS = [
     _secretsmanager.reset, _kinesis.reset, _cloudwatch.reset, _acm.reset,
     _waf.reset, _stepfunctions.reset, _ecr.reset, _ecs.reset, _rds.reset,
     _elasticache.reset, _glue.reset, _athena.reset, _apigateway.reset,
-    _firehose.reset, _route53.reset, _cognito.reset, _ec2.reset, _emr.reset,
-    _alb.reset, _efs.reset, _kms.reset,
+    _apigw1.reset, _firehose.reset, _route53.reset, _cognito.reset, _ec2.reset,
+    _emr.reset, _alb.reset, _efs.reset, _kms.reset,
 ]
 
 
@@ -640,6 +838,12 @@ EXPECTED_GETATT_KEYS = {
     "AWS::KMS::Key": {"Arn", "KeyId"},
     # ElastiCache ReplicationGroup
     "AWS::ElastiCache::ReplicationGroup": {"PrimaryEndPoint.Address", "PrimaryEndPoint.Port", "Arn"},
+    # API Gateway V1 RestApi
+    "AWS::ApiGateway::RestApi": {"RootResourceId"},
+    # API Gateway V1 ApiKey
+    "AWS::ApiGateway::ApiKey": {"APIKeyId"},
+    # API Gateway V1 UsagePlan
+    "AWS::ApiGateway::UsagePlan": {"Id"},
 }
 
 # Resource types that have expected GetAtt attributes
@@ -1012,6 +1216,19 @@ _EXPECTED_RESOURCE_TYPES = [
     # KMS
     "AWS::KMS::Key",
     "AWS::KMS::Alias",
+    # SQS QueuePolicy / S3 BucketPolicy / WAFv2 WebACLAssociation
+    "AWS::SQS::QueuePolicy",
+    "AWS::WAFv2::WebACLAssociation",
+    "AWS::S3::BucketPolicy",
+    # API Gateway V1
+    "AWS::ApiGateway::RestApi",
+    "AWS::ApiGateway::Resource",
+    "AWS::ApiGateway::Method",
+    "AWS::ApiGateway::Deployment",
+    "AWS::ApiGateway::Stage",
+    "AWS::ApiGateway::ApiKey",
+    "AWS::ApiGateway::UsagePlan",
+    "AWS::ApiGateway::UsagePlanKey",
 ]
 
 
@@ -1308,3 +1525,488 @@ def test_error_propagation_no_state_corruption(data, stack_name, logical_id):
         store = store_fn()
         store.pop(bystander_key, None)
         cleanup()
+
+
+# ---------------------------------------------------------------------------
+# Dedicated round-trip property tests (Properties 1–6)
+# ---------------------------------------------------------------------------
+
+# Strategy for JSON-safe policy documents
+_POLICY_STATEMENT = st.fixed_dictionaries({
+    "Effect": st.sampled_from(["Allow", "Deny"]),
+    "Action": st.sampled_from(["sqs:SendMessage", "sqs:ReceiveMessage", "s3:GetObject"]),
+    "Resource": st.just("*"),
+})
+_POLICY_DOC = st.fixed_dictionaries({
+    "Version": st.just("2012-10-17"),
+    "Statement": st.lists(_POLICY_STATEMENT, min_size=0, max_size=3),
+})
+
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+    policy_doc=_POLICY_DOC,
+)
+def test_sqs_queue_policy_round_trip(stack_name, logical_id, policy_doc):
+    """Feature: cfn-provisioners-remaining, Property 1: SQS QueuePolicy Round-Trip
+    For any valid JSON policy document and target queue, provisioning then
+    reading the queue's Policy attribute should return the same document.
+    Validates: Requirements 1.1, 18.1
+    """
+    _reset_all()
+
+    queue_url = f"http://localhost:4566/000000000000/q-{logical_id}"
+    _sqs._queues[queue_url] = {"attributes": {}, "messages": [], "inflight": []}
+
+    props = {"Queues": [queue_url], "PolicyDocument": policy_doc}
+
+    try:
+        physical_id, attrs = _provision_resource("AWS::SQS::QueuePolicy", logical_id, props, stack_name)
+
+        # Read back the policy from the queue's attributes
+        stored_policy_str = _sqs._queues[queue_url]["attributes"].get("Policy")
+        assert stored_policy_str is not None, "Policy attribute not set on queue"
+        stored_policy = json.loads(stored_policy_str)
+        assert stored_policy == policy_doc, (
+            f"Policy mismatch:\n  Expected: {policy_doc}\n  Got: {stored_policy}"
+        )
+
+        _delete_resource("AWS::SQS::QueuePolicy", physical_id, props)
+    finally:
+        _sqs._queues.pop(queue_url, None)
+
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+    cluster_name=SAFE_NAME,
+)
+def test_ecs_cluster_round_trip(stack_name, logical_id, cluster_name):
+    """Feature: cfn-provisioners-remaining, Property 2: ECS Cluster Round-Trip
+    For any valid cluster name, provisioning then describing should return
+    matching name and ACTIVE status.
+    Validates: Requirements 13.1
+    """
+    _reset_all()
+
+    props = {"ClusterName": cluster_name}
+    physical_id, attrs = _provision_resource("AWS::ECS::Cluster", logical_id, props, stack_name)
+
+    try:
+        stored = _ecs._clusters.get(cluster_name)
+        assert stored is not None, f"Cluster {cluster_name!r} not found in store"
+        assert stored["clusterName"] == cluster_name, (
+            f"Cluster name mismatch: {stored['clusterName']} != {cluster_name}"
+        )
+        assert stored["status"] == "ACTIVE", f"Cluster status is {stored['status']}, expected ACTIVE"
+    finally:
+        _delete_resource("AWS::ECS::Cluster", physical_id, props)
+
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+    family=SAFE_NAME,
+    container_name=SAFE_NAME,
+    image=st.from_regex(r"[a-z][a-z0-9]{2,15}/[a-z][a-z0-9]{2,15}", fullmatch=True),
+)
+def test_ecs_taskdef_round_trip(stack_name, logical_id, family, container_name, image):
+    """Feature: cfn-provisioners-remaining, Property 3: ECS TaskDefinition Round-Trip
+    For any valid task definition inputs, provisioning then describing should
+    return matching family, container names, and images.
+    Validates: Requirements 14.1
+    """
+    _reset_all()
+
+    props = {
+        "Family": family,
+        "ContainerDefinitions": [{"name": container_name, "image": image, "memory": 128}],
+    }
+    physical_id, attrs = _provision_resource("AWS::ECS::TaskDefinition", logical_id, props, stack_name)
+
+    try:
+        # Find the task def by ARN
+        td = None
+        for v in _ecs._task_defs.values():
+            if v.get("taskDefinitionArn") == physical_id:
+                td = v
+                break
+        assert td is not None, f"TaskDefinition {physical_id!r} not found"
+        assert td["family"] == family, f"Family mismatch: {td['family']} != {family}"
+        assert len(td["containerDefinitions"]) == 1
+        cdef = td["containerDefinitions"][0]
+        assert cdef["name"] == container_name, f"Container name mismatch: {cdef['name']} != {container_name}"
+        assert cdef["image"] == image, f"Image mismatch: {cdef['image']} != {image}"
+    finally:
+        _delete_resource("AWS::ECS::TaskDefinition", physical_id, props)
+
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+    service_name=SAFE_NAME,
+    desired_count=st.integers(min_value=0, max_value=10),
+)
+def test_ecs_service_round_trip(stack_name, logical_id, service_name, desired_count):
+    """Feature: cfn-provisioners-remaining, Property 4: ECS Service Round-Trip
+    For any valid service inputs, provisioning then describing should return
+    matching desired count and task definition reference.
+    Validates: Requirements 15.1
+    """
+    _reset_all()
+
+    # Pre-create a cluster
+    cluster_name = f"cluster-{logical_id}"
+    _ecs._clusters[cluster_name] = {
+        "clusterArn": f"arn:aws:ecs:us-east-1:000000000000:cluster/{cluster_name}",
+        "clusterName": cluster_name, "status": "ACTIVE",
+    }
+
+    td_ref = "fam:1"
+    props = {
+        "Cluster": cluster_name,
+        "ServiceName": service_name,
+        "TaskDefinition": td_ref,
+        "DesiredCount": desired_count,
+    }
+    physical_id, attrs = _provision_resource("AWS::ECS::Service", logical_id, props, stack_name)
+
+    try:
+        svc_key = f"{cluster_name}/{service_name}"
+        stored = _ecs._services.get(svc_key)
+        assert stored is not None, f"Service {svc_key!r} not found"
+        assert stored["desiredCount"] == desired_count, (
+            f"DesiredCount mismatch: {stored['desiredCount']} != {desired_count}"
+        )
+        assert stored["taskDefinition"] == td_ref, (
+            f"TaskDefinition mismatch: {stored['taskDefinition']} != {td_ref}"
+        )
+    finally:
+        _delete_resource("AWS::ECS::Service", physical_id, props)
+        _ecs._clusters.pop(cluster_name, None)
+
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+    db_id=st.from_regex(r"[a-z][a-z0-9]{2,15}", fullmatch=True),
+    engine=st.sampled_from(["postgres", "mysql", "mariadb"]),
+    db_name=SAFE_NAME,
+)
+def test_rds_dbinstance_round_trip(stack_name, logical_id, db_id, engine, db_name):
+    """Feature: cfn-provisioners-remaining, Property 5: RDS DBInstance Round-Trip
+    For any valid DB instance inputs, provisioning then describing should
+    return matching engine, identifier, and DB name.
+    Validates: Requirements 16.1
+    """
+    _reset_all()
+
+    props = {
+        "DBInstanceIdentifier": db_id,
+        "Engine": engine,
+        "DBName": db_name,
+    }
+    physical_id, attrs = _provision_resource("AWS::RDS::DBInstance", logical_id, props, stack_name)
+
+    try:
+        stored = _rds._instances.get(db_id)
+        assert stored is not None, f"DB instance {db_id!r} not found"
+        assert stored["Engine"] == engine, f"Engine mismatch: {stored['Engine']} != {engine}"
+        assert stored["DBInstanceIdentifier"] == db_id, (
+            f"Identifier mismatch: {stored['DBInstanceIdentifier']} != {db_id}"
+        )
+        assert stored["DBName"] == db_name, f"DBName mismatch: {stored['DBName']} != {db_name}"
+    finally:
+        _delete_resource("AWS::RDS::DBInstance", physical_id, props)
+
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+    secret_name=SAFE_NAME,
+    secret_string=st.text(min_size=1, max_size=200, alphabet=st.characters(whitelist_categories=("L", "N", "P", "Z"))),
+)
+def test_secretsmanager_secret_round_trip(stack_name, logical_id, secret_name, secret_string):
+    """Feature: cfn-provisioners-remaining, Property 6: SecretsManager Secret Round-Trip
+    For any valid secret inputs, provisioning then retrieving the secret value
+    should return the same secret string.
+    Validates: Requirements 17.1
+    """
+    _reset_all()
+
+    props = {"Name": secret_name, "SecretString": secret_string}
+    physical_id, attrs = _provision_resource("AWS::SecretsManager::Secret", logical_id, props, stack_name)
+
+    try:
+        stored = _secretsmanager._secrets.get(secret_name)
+        assert stored is not None, f"Secret {secret_name!r} not found"
+        assert stored["ARN"] == physical_id, "ARN mismatch"
+        # Find the AWSCURRENT version
+        current_value = None
+        for vid, ver in stored["Versions"].items():
+            if "AWSCURRENT" in ver.get("Stages", []):
+                current_value = ver.get("SecretString")
+                break
+        assert current_value == secret_string, (
+            f"SecretString mismatch:\n  Expected: {secret_string!r}\n  Got: {current_value!r}"
+        )
+    finally:
+        _delete_resource("AWS::SecretsManager::Secret", physical_id, props)
+
+
+# ---------------------------------------------------------------------------
+# Property 7: ELBv2 LoadBalancer Round-Trip
+# ---------------------------------------------------------------------------
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+    lb_name=SAFE_NAME,
+    scheme=st.sampled_from(["internet-facing", "internal"]),
+    lb_type=st.sampled_from(["application", "network"]),
+)
+def test_elbv2_lb_round_trip(stack_name, logical_id, lb_name, scheme, lb_type):
+    """Feature: cfn-provisioners-remaining, Property 7: ELBv2 LoadBalancer Round-Trip
+    For any valid LB inputs, provisioning then describing should return
+    matching name and active state.
+    Validates: Requirements 19.1
+    """
+    _reset_all()
+
+    props = {"Name": lb_name, "Scheme": scheme, "Type": lb_type}
+    physical_id, attrs = _provision_resource("AWS::ElasticLoadBalancingV2::LoadBalancer", logical_id, props, stack_name)
+
+    try:
+        stored = _alb._lbs.get(physical_id)
+        assert stored is not None, f"LB {physical_id!r} not found in store"
+        assert stored["LoadBalancerName"] == lb_name, (
+            f"Name mismatch: {stored['LoadBalancerName']} != {lb_name}"
+        )
+        assert stored["State"] == "active", f"State is {stored['State']}, expected active"
+        assert stored["Scheme"] == scheme, f"Scheme mismatch: {stored['Scheme']} != {scheme}"
+        assert stored["Type"] == lb_type, f"Type mismatch: {stored['Type']} != {lb_type}"
+    finally:
+        _delete_resource("AWS::ElasticLoadBalancingV2::LoadBalancer", physical_id, props)
+
+
+# ---------------------------------------------------------------------------
+# Property 8: ELBv2 TargetGroup Round-Trip
+# ---------------------------------------------------------------------------
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+    tg_name=SAFE_NAME,
+    protocol=st.sampled_from(["HTTP", "HTTPS", "TCP"]),
+    port=st.integers(min_value=1, max_value=65535),
+)
+def test_elbv2_tg_round_trip(stack_name, logical_id, tg_name, protocol, port):
+    """Feature: cfn-provisioners-remaining, Property 8: ELBv2 TargetGroup Round-Trip
+    For any valid TG inputs, provisioning then describing should return
+    matching name, protocol, and port.
+    Validates: Requirements 20.1
+    """
+    _reset_all()
+
+    props = {"Name": tg_name, "Protocol": protocol, "Port": port}
+    physical_id, attrs = _provision_resource("AWS::ElasticLoadBalancingV2::TargetGroup", logical_id, props, stack_name)
+
+    try:
+        stored = _alb._tgs.get(physical_id)
+        assert stored is not None, f"TG {physical_id!r} not found in store"
+        assert stored["TargetGroupName"] == tg_name, (
+            f"Name mismatch: {stored['TargetGroupName']} != {tg_name}"
+        )
+        assert stored["Protocol"] == protocol, f"Protocol mismatch: {stored['Protocol']} != {protocol}"
+        assert stored["Port"] == port, f"Port mismatch: {stored['Port']} != {port}"
+    finally:
+        _delete_resource("AWS::ElasticLoadBalancingV2::TargetGroup", physical_id, props)
+
+
+# ---------------------------------------------------------------------------
+# Property 9: WAFv2 WebACL Round-Trip
+# ---------------------------------------------------------------------------
+
+_WAF_DEFAULT_ACTION = st.sampled_from([{"Allow": {}}, {"Block": {}}])
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+    acl_name=SAFE_NAME,
+    default_action=_WAF_DEFAULT_ACTION,
+)
+def test_wafv2_webacl_round_trip(stack_name, logical_id, acl_name, default_action):
+    """Feature: cfn-provisioners-remaining, Property 9: WAFv2 WebACL Round-Trip
+    For any valid WebACL inputs, provisioning then retrieving should return
+    matching name, default action, and rules.
+    Validates: Requirements 21.1
+    """
+    _reset_all()
+
+    rules = [{"Name": "r1", "Priority": 1, "Statement": {}, "Action": {"Allow": {}},
+              "VisibilityConfig": {"SampledRequestsEnabled": True, "CloudWatchMetricsEnabled": True, "MetricName": "r1"}}]
+    props = {"Name": acl_name, "DefaultAction": default_action, "Rules": rules,
+             "Scope": "REGIONAL", "VisibilityConfig": {}}
+    physical_id, attrs = _provision_resource("AWS::WAFv2::WebACL", logical_id, props, stack_name)
+
+    try:
+        # physical_id is the ARN; find the WebACL by matching ARN
+        stored = None
+        for uid, acl in _waf._web_acls.items():
+            if acl["ARN"] == physical_id:
+                stored = acl
+                break
+        assert stored is not None, f"WebACL {physical_id!r} not found"
+        assert stored["Name"] == acl_name, f"Name mismatch: {stored['Name']} != {acl_name}"
+        assert stored["DefaultAction"] == default_action, (
+            f"DefaultAction mismatch: {stored['DefaultAction']} != {default_action}"
+        )
+        assert stored["Rules"] == rules, f"Rules mismatch"
+    finally:
+        _delete_resource("AWS::WAFv2::WebACL", physical_id, props)
+
+
+# ---------------------------------------------------------------------------
+# Property 10: API Gateway RestApi Round-Trip
+# ---------------------------------------------------------------------------
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+    api_name=SAFE_NAME,
+)
+def test_apigw1_restapi_round_trip(stack_name, logical_id, api_name):
+    """Feature: cfn-provisioners-remaining, Property 10: API Gateway RestApi Round-Trip
+    For any valid REST API name, provisioning then retrieving should return
+    matching name and valid root resource ID.
+    Validates: Requirements 22.1
+    """
+    _reset_all()
+
+    props = {"Name": api_name}
+    physical_id, attrs = _provision_resource("AWS::ApiGateway::RestApi", logical_id, props, stack_name)
+
+    try:
+        stored = _apigw1._rest_apis.get(physical_id)
+        assert stored is not None, f"RestApi {physical_id!r} not found"
+        assert stored["name"] == api_name, f"Name mismatch: {stored['name']} != {api_name}"
+
+        # Verify root resource exists
+        root_id = attrs.get("RootResourceId", "")
+        assert root_id, "RootResourceId attribute is empty"
+        resources = _apigw1._resources.get(physical_id, {})
+        root_res = resources.get(root_id)
+        assert root_res is not None, f"Root resource {root_id!r} not found"
+        assert root_res["path"] == "/", f"Root resource path is {root_res['path']!r}, expected '/'"
+    finally:
+        _delete_resource("AWS::ApiGateway::RestApi", physical_id, props)
+
+
+# ---------------------------------------------------------------------------
+# Property 11: API Gateway Resource Round-Trip
+# ---------------------------------------------------------------------------
+
+_PATH_PART = st.from_regex(r"[a-z][a-z0-9]{1,15}", fullmatch=True)
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+    path_part=_PATH_PART,
+)
+def test_apigw1_resource_round_trip(stack_name, logical_id, path_part):
+    """Feature: cfn-provisioners-remaining, Property 11: API Gateway Resource Round-Trip
+    For any valid path part, provisioning then retrieving should return
+    matching path part and parent ID.
+    Validates: Requirements 23.1
+    """
+    _reset_all()
+
+    # Pre-create a REST API to get an api_id and root resource
+    api_props = {"Name": f"api-{logical_id}"}
+    api_id, api_attrs = _provision_resource("AWS::ApiGateway::RestApi", "ApiRes", api_props, stack_name)
+    root_id = api_attrs["RootResourceId"]
+
+    props = {"RestApiId": api_id, "ParentId": root_id, "PathPart": path_part}
+    physical_id, attrs = _provision_resource("AWS::ApiGateway::Resource", logical_id, props, stack_name)
+
+    try:
+        resources = _apigw1._resources.get(api_id, {})
+        stored = resources.get(physical_id)
+        assert stored is not None, f"Resource {physical_id!r} not found"
+        assert stored["pathPart"] == path_part, f"PathPart mismatch: {stored['pathPart']} != {path_part}"
+        assert stored["parentId"] == root_id, f"ParentId mismatch: {stored['parentId']} != {root_id}"
+    finally:
+        _delete_resource("AWS::ApiGateway::Resource", physical_id, props)
+        _delete_resource("AWS::ApiGateway::RestApi", api_id, api_props)
+
+
+# ---------------------------------------------------------------------------
+# Property 12: API Gateway ApiKey Round-Trip
+# ---------------------------------------------------------------------------
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+    key_name=SAFE_NAME,
+    enabled=st.booleans(),
+)
+def test_apigw1_apikey_round_trip(stack_name, logical_id, key_name, enabled):
+    """Feature: cfn-provisioners-remaining, Property 12: API Gateway ApiKey Round-Trip
+    For any valid API key inputs, provisioning then retrieving should return
+    matching name and enabled status.
+    Validates: Requirements 24.1
+    """
+    _reset_all()
+
+    props = {"Name": key_name, "Enabled": enabled}
+    physical_id, attrs = _provision_resource("AWS::ApiGateway::ApiKey", logical_id, props, stack_name)
+
+    try:
+        stored = _apigw1._api_keys.get(physical_id)
+        assert stored is not None, f"ApiKey {physical_id!r} not found"
+        assert stored["name"] == key_name, f"Name mismatch: {stored['name']} != {key_name}"
+        assert stored["enabled"] == enabled, f"Enabled mismatch: {stored['enabled']} != {enabled}"
+    finally:
+        _delete_resource("AWS::ApiGateway::ApiKey", physical_id, props)
+
+
+# ---------------------------------------------------------------------------
+# Property 13: API Gateway UsagePlan Round-Trip
+# ---------------------------------------------------------------------------
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+    plan_name=SAFE_NAME,
+)
+def test_apigw1_usageplan_round_trip(stack_name, logical_id, plan_name):
+    """Feature: cfn-provisioners-remaining, Property 13: API Gateway UsagePlan Round-Trip
+    For any valid usage plan name, provisioning then retrieving should return
+    matching name.
+    Validates: Requirements 25.1
+    """
+    _reset_all()
+
+    props = {"UsagePlanName": plan_name}
+    physical_id, attrs = _provision_resource("AWS::ApiGateway::UsagePlan", logical_id, props, stack_name)
+
+    try:
+        stored = _apigw1._usage_plans.get(physical_id)
+        assert stored is not None, f"UsagePlan {physical_id!r} not found"
+        assert stored["name"] == plan_name, f"Name mismatch: {stored['name']} != {plan_name}"
+    finally:
+        _delete_resource("AWS::ApiGateway::UsagePlan", physical_id, props)
