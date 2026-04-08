@@ -2010,3 +2010,682 @@ def test_apigw1_usageplan_round_trip(stack_name, logical_id, plan_name):
         assert stored["name"] == plan_name, f"Name mismatch: {stored['name']} != {plan_name}"
     finally:
         _delete_resource("AWS::ApiGateway::UsagePlan", physical_id, props)
+
+
+# ---------------------------------------------------------------------------
+# Property 1: S3 Bucket Round-Trip
+# ---------------------------------------------------------------------------
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+    bucket_name=SAFE_NAME,
+)
+def test_s3_bucket_round_trip(stack_name, logical_id, bucket_name):
+    """Feature: cfn-provisioner-tests-core, Property 1: S3 Bucket Round-Trip
+    For any valid bucket name, provisioning an S3 bucket and reading back
+    should produce a stored record with matching region and Arn.
+    Validates: Requirements 1.1
+    """
+    _reset_all()
+
+    props = {"BucketName": bucket_name}
+    physical_id, attrs = _provision_resource("AWS::S3::Bucket", logical_id, props, stack_name)
+
+    try:
+        stored = _s3._buckets.get(bucket_name)
+        assert stored is not None, f"Bucket {bucket_name!r} not found in store"
+        assert stored["region"] == "us-east-1", f"Region mismatch: {stored['region']}"
+        assert attrs["Arn"] == f"arn:aws:s3:::{bucket_name}", (
+            f"Arn mismatch: {attrs['Arn']} != arn:aws:s3:::{bucket_name}"
+        )
+    finally:
+        _delete_resource("AWS::S3::Bucket", physical_id, props)
+
+
+# ---------------------------------------------------------------------------
+# Property 2: SQS Queue Round-Trip
+# ---------------------------------------------------------------------------
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+    queue_name=SAFE_NAME,
+)
+def test_sqs_queue_round_trip(stack_name, logical_id, queue_name):
+    """Feature: cfn-provisioner-tests-core, Property 2: SQS Queue Round-Trip
+    For any valid queue name, provisioning an SQS queue and reading back
+    should produce a stored record with matching name, URL, and QueueArn.
+    Validates: Requirements 2.1
+    """
+    _reset_all()
+
+    props = {"QueueName": queue_name}
+    physical_id, attrs = _provision_resource("AWS::SQS::Queue", logical_id, props, stack_name)
+
+    try:
+        stored = _sqs._queues.get(physical_id)
+        assert stored is not None, f"Queue not found at URL {physical_id!r}"
+        assert stored["name"] == queue_name, f"Name mismatch: {stored['name']} != {queue_name}"
+        assert queue_name in stored["url"], f"URL {stored['url']} does not contain {queue_name}"
+        assert queue_name in stored["attributes"]["QueueArn"], (
+            f"QueueArn {stored['attributes']['QueueArn']} does not contain {queue_name}"
+        )
+    finally:
+        _delete_resource("AWS::SQS::Queue", physical_id, props)
+
+
+# ---------------------------------------------------------------------------
+# Property 3: SNS Topic Round-Trip
+# ---------------------------------------------------------------------------
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+    topic_name=SAFE_NAME,
+)
+def test_sns_topic_round_trip(stack_name, logical_id, topic_name):
+    """Feature: cfn-provisioner-tests-core, Property 3: SNS Topic Round-Trip
+    For any valid topic name, provisioning an SNS topic and reading back
+    should produce a stored record with matching name and arn.
+    Validates: Requirements 3.1
+    """
+    _reset_all()
+
+    props = {"TopicName": topic_name}
+    physical_id, attrs = _provision_resource("AWS::SNS::Topic", logical_id, props, stack_name)
+
+    try:
+        stored = _sns._topics.get(physical_id)
+        assert stored is not None, f"Topic {physical_id!r} not found in store"
+        assert stored["name"] == topic_name, f"Name mismatch: {stored['name']} != {topic_name}"
+        assert topic_name in stored["arn"], f"Arn {stored['arn']} does not contain {topic_name}"
+    finally:
+        _delete_resource("AWS::SNS::Topic", physical_id, props)
+
+
+# ---------------------------------------------------------------------------
+# Property 4: SNS Subscription Round-Trip
+# ---------------------------------------------------------------------------
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+    topic_name=SAFE_NAME,
+    protocol=st.sampled_from(["sqs", "lambda", "email"]),
+    endpoint=SAFE_NAME,
+)
+def test_sns_subscription_round_trip(stack_name, logical_id, topic_name, protocol, endpoint):
+    """Feature: cfn-provisioner-tests-core, Property 4: SNS Subscription Round-Trip
+    For any valid protocol and endpoint, provisioning an SNS subscription under
+    an existing topic should produce a subscription with matching fields.
+    Validates: Requirements 4.1
+    """
+    _reset_all()
+
+    # Pre-create parent topic
+    topic_props = {"TopicName": topic_name}
+    topic_pid, _ = _provision_resource("AWS::SNS::Topic", "ParentTopic", topic_props, stack_name)
+
+    try:
+        props = {"TopicArn": topic_pid, "Protocol": protocol, "Endpoint": endpoint}
+        sub_pid, sub_attrs = _provision_resource("AWS::SNS::Subscription", logical_id, props, stack_name)
+
+        try:
+            topic = _sns._topics.get(topic_pid)
+            assert topic is not None, f"Parent topic {topic_pid!r} not found"
+            subs = topic["subscriptions"]
+            match = [s for s in subs if s["arn"] == sub_pid]
+            assert len(match) == 1, f"Expected 1 subscription with arn {sub_pid}, found {len(match)}"
+            assert match[0]["protocol"] == protocol, f"Protocol mismatch: {match[0]['protocol']} != {protocol}"
+            assert match[0]["endpoint"] == endpoint, f"Endpoint mismatch: {match[0]['endpoint']} != {endpoint}"
+        finally:
+            _delete_resource("AWS::SNS::Subscription", sub_pid, props)
+    finally:
+        _delete_resource("AWS::SNS::Topic", topic_pid, topic_props)
+
+
+# ---------------------------------------------------------------------------
+# Property 5: DynamoDB Table Round-Trip
+# ---------------------------------------------------------------------------
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+    table_name=SAFE_NAME,
+    pk_name=SAFE_NAME,
+)
+def test_dynamodb_table_round_trip(stack_name, logical_id, table_name, pk_name):
+    """Feature: cfn-provisioner-tests-core, Property 5: DynamoDB Table Round-Trip
+    For any valid table name and hash key, provisioning a DynamoDB table and
+    reading back should produce matching TableName, KeySchema, and TableArn.
+    Validates: Requirements 5.1
+    """
+    _reset_all()
+
+    key_schema = [{"AttributeName": pk_name, "KeyType": "HASH"}]
+    attr_defs = [{"AttributeName": pk_name, "AttributeType": "S"}]
+    props = {
+        "TableName": table_name,
+        "KeySchema": key_schema,
+        "AttributeDefinitions": attr_defs,
+    }
+    physical_id, attrs = _provision_resource("AWS::DynamoDB::Table", logical_id, props, stack_name)
+
+    try:
+        stored = _dynamodb._tables.get(table_name)
+        assert stored is not None, f"Table {table_name!r} not found in store"
+        assert stored["TableName"] == table_name, f"TableName mismatch: {stored['TableName']} != {table_name}"
+        assert stored["KeySchema"] == key_schema, f"KeySchema mismatch: {stored['KeySchema']} != {key_schema}"
+        assert table_name in stored["TableArn"], f"TableArn {stored['TableArn']} does not contain {table_name}"
+    finally:
+        _delete_resource("AWS::DynamoDB::Table", physical_id, props)
+
+
+# ---------------------------------------------------------------------------
+# Property 6: Lambda Function Round-Trip
+# ---------------------------------------------------------------------------
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+    func_name=SAFE_NAME,
+    runtime=st.sampled_from(["python3.9", "python3.12", "nodejs18.x"]),
+    handler=st.just("index.handler"),
+)
+def test_lambda_function_round_trip(stack_name, logical_id, func_name, runtime, handler):
+    """Feature: cfn-provisioner-tests-core, Property 6: Lambda Function Round-Trip
+    For any valid function name, runtime, and handler, provisioning a Lambda function
+    and reading back should produce matching FunctionName, Runtime, Handler, FunctionArn.
+    Validates: Requirements 6.1
+    """
+    _reset_all()
+
+    props = {
+        "FunctionName": func_name,
+        "Runtime": runtime,
+        "Handler": handler,
+        "Code": {"ZipFile": "def handler(event, context): pass"},
+    }
+    physical_id, attrs = _provision_resource("AWS::Lambda::Function", logical_id, props, stack_name)
+
+    try:
+        stored = _lambda_svc._functions.get(func_name)
+        assert stored is not None, f"Function {func_name!r} not found in store"
+        cfg = stored["config"]
+        assert cfg["FunctionName"] == func_name, f"FunctionName mismatch: {cfg['FunctionName']} != {func_name}"
+        assert cfg["Runtime"] == runtime, f"Runtime mismatch: {cfg['Runtime']} != {runtime}"
+        assert cfg["Handler"] == handler, f"Handler mismatch: {cfg['Handler']} != {handler}"
+        assert func_name in cfg["FunctionArn"], f"FunctionArn {cfg['FunctionArn']} does not contain {func_name}"
+        assert attrs["Arn"] == cfg["FunctionArn"], f"Attr Arn mismatch: {attrs['Arn']} != {cfg['FunctionArn']}"
+    finally:
+        _delete_resource("AWS::Lambda::Function", physical_id, props)
+
+
+# ---------------------------------------------------------------------------
+# Property 7: IAM Role Round-Trip
+# ---------------------------------------------------------------------------
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+    role_name=SAFE_NAME,
+)
+def test_iam_role_round_trip(stack_name, logical_id, role_name):
+    """Feature: cfn-provisioner-tests-core, Property 7: IAM Role Round-Trip
+    For any valid role name, provisioning an IAM role and reading back
+    should produce matching RoleName, Arn, and AssumeRolePolicyDocument.
+    Validates: Requirements 7.1
+    """
+    _reset_all()
+
+    assume_doc = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": {"Service": "lambda.amazonaws.com"}, "Action": "sts:AssumeRole"}]}
+    props = {
+        "RoleName": role_name,
+        "AssumeRolePolicyDocument": assume_doc,
+    }
+    physical_id, attrs = _provision_resource("AWS::IAM::Role", logical_id, props, stack_name)
+
+    try:
+        stored = _iam_sts._roles.get(role_name)
+        assert stored is not None, f"Role {role_name!r} not found in store"
+        assert stored["RoleName"] == role_name, f"RoleName mismatch: {stored['RoleName']} != {role_name}"
+        assert role_name in stored["Arn"], f"Arn {stored['Arn']} does not contain {role_name}"
+        assert attrs["Arn"] == stored["Arn"], f"Attr Arn mismatch: {attrs['Arn']} != {stored['Arn']}"
+        # AssumeRolePolicyDocument is stored as JSON string
+        assert stored["AssumeRolePolicyDocument"] == json.dumps(assume_doc), (
+            f"AssumeRolePolicyDocument mismatch: {stored['AssumeRolePolicyDocument']} != {json.dumps(assume_doc)}"
+        )
+    finally:
+        _delete_resource("AWS::IAM::Role", physical_id, props)
+
+
+# ---------------------------------------------------------------------------
+# Property 8: IAM Policy Round-Trip
+# ---------------------------------------------------------------------------
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+    policy_name=SAFE_NAME,
+)
+def test_iam_policy_round_trip(stack_name, logical_id, policy_name):
+    """Feature: cfn-provisioner-tests-core, Property 8: IAM Policy Round-Trip
+    For any valid policy name, provisioning an IAM policy and reading back
+    should produce matching PolicyName, Arn, and policy document.
+    Validates: Requirements 8.1
+    """
+    _reset_all()
+
+    pol_doc = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "s3:GetObject", "Resource": "*"}]}
+    props = {
+        "PolicyName": policy_name,
+        "PolicyDocument": pol_doc,
+    }
+    physical_id, attrs = _provision_resource("AWS::IAM::Policy", logical_id, props, stack_name)
+
+    try:
+        stored = _iam_sts._policies.get(physical_id)
+        assert stored is not None, f"Policy {physical_id!r} not found in store"
+        assert stored["PolicyName"] == policy_name, f"PolicyName mismatch: {stored['PolicyName']} != {policy_name}"
+        assert stored["Arn"] == physical_id, f"Arn mismatch: {stored['Arn']} != {physical_id}"
+        assert attrs["PolicyArn"] == physical_id, f"Attr PolicyArn mismatch: {attrs['PolicyArn']} != {physical_id}"
+        # Check the default version document
+        default_ver = [v for v in stored["Versions"] if v["IsDefaultVersion"]]
+        assert len(default_ver) == 1, f"Expected 1 default version, found {len(default_ver)}"
+        assert default_ver[0]["Document"] == json.dumps(pol_doc), (
+            f"Document mismatch: {default_ver[0]['Document']} != {json.dumps(pol_doc)}"
+        )
+    finally:
+        _delete_resource("AWS::IAM::Policy", physical_id, props)
+
+
+# ---------------------------------------------------------------------------
+# Property 9: IAM InstanceProfile Round-Trip
+# ---------------------------------------------------------------------------
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+    profile_name=SAFE_NAME,
+)
+def test_iam_instance_profile_round_trip(stack_name, logical_id, profile_name):
+    """Feature: cfn-provisioner-tests-core, Property 9: IAM InstanceProfile Round-Trip
+    For any valid instance profile name, provisioning an IAM instance profile
+    and reading back should produce matching InstanceProfileName and Arn.
+    Validates: Requirements 9.1
+    """
+    _reset_all()
+
+    props = {"InstanceProfileName": profile_name}
+    physical_id, attrs = _provision_resource("AWS::IAM::InstanceProfile", logical_id, props, stack_name)
+
+    try:
+        stored = _iam_sts._instance_profiles.get(profile_name)
+        assert stored is not None, f"InstanceProfile {profile_name!r} not found in store"
+        assert stored["InstanceProfileName"] == profile_name, (
+            f"InstanceProfileName mismatch: {stored['InstanceProfileName']} != {profile_name}"
+        )
+        assert profile_name in stored["Arn"], f"Arn {stored['Arn']} does not contain {profile_name}"
+        assert attrs["Arn"] == stored["Arn"], f"Attr Arn mismatch: {attrs['Arn']} != {stored['Arn']}"
+    finally:
+        _delete_resource("AWS::IAM::InstanceProfile", physical_id, props)
+
+
+# ---------------------------------------------------------------------------
+# Property 10: SSM Parameter Round-Trip
+# ---------------------------------------------------------------------------
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+    param_name=SAFE_NAME,
+    param_type=st.sampled_from(["String", "StringList", "SecureString"]),
+    value=SAFE_NAME,
+)
+def test_ssm_parameter_round_trip(stack_name, logical_id, param_name, param_type, value):
+    """Feature: cfn-provisioner-tests-core, Property 10: SSM Parameter Round-Trip
+    For any valid parameter name, type, and value, provisioning an SSM parameter
+    and reading back should produce matching Name, Type, and Value.
+    Validates: Requirements 10.1
+    """
+    _reset_all()
+
+    props = {"Name": param_name, "Type": param_type, "Value": value}
+    physical_id, attrs = _provision_resource("AWS::SSM::Parameter", logical_id, props, stack_name)
+
+    try:
+        stored = _ssm._parameters.get(param_name)
+        assert stored is not None, f"Parameter {param_name!r} not found in store"
+        assert stored["Name"] == param_name, f"Name mismatch: {stored['Name']} != {param_name}"
+        assert stored["Type"] == param_type, f"Type mismatch: {stored['Type']} != {param_type}"
+        assert stored["Value"] == value, f"Value mismatch: {stored['Value']} != {value}"
+    finally:
+        _delete_resource("AWS::SSM::Parameter", physical_id, props)
+
+# ---------------------------------------------------------------------------
+# Property 11: CloudWatch Logs LogGroup Round-Trip
+# ---------------------------------------------------------------------------
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+    group_name=SAFE_NAME,
+    retention=st.sampled_from([1, 3, 5, 7, 14, 30, 60, 90, None]),
+)
+def test_cwlogs_log_group_round_trip(stack_name, logical_id, group_name, retention):
+    """Feature: cfn-provisioner-tests-core, Property 11: CloudWatch Logs LogGroup Round-Trip
+    For any valid log group name and retention setting, provisioning a CloudWatch Logs
+    log group and reading back should produce matching arn and retentionInDays.
+    Validates: Requirements 11.1
+    """
+    _reset_all()
+
+    props = {"LogGroupName": group_name}
+    if retention is not None:
+        props["RetentionInDays"] = retention
+
+    physical_id, attrs = _provision_resource("AWS::Logs::LogGroup", logical_id, props, stack_name)
+
+    try:
+        stored = _cw_logs._log_groups.get(group_name)
+        assert stored is not None, f"LogGroup {group_name!r} not found in store"
+        assert stored["arn"] == attrs["Arn"], f"Arn mismatch: {stored['arn']} != {attrs['Arn']}"
+        expected_retention = int(retention) if retention is not None else None
+        assert stored["retentionInDays"] == expected_retention, (
+            f"retentionInDays mismatch: {stored['retentionInDays']} != {expected_retention}"
+        )
+    finally:
+        _delete_resource("AWS::Logs::LogGroup", physical_id, props)
+
+
+# ---------------------------------------------------------------------------
+# Property 12: EventBridge Rule Round-Trip
+# ---------------------------------------------------------------------------
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+    rule_name=SAFE_NAME,
+    state=st.sampled_from(["ENABLED", "DISABLED"]),
+)
+def test_eventbridge_rule_round_trip(stack_name, logical_id, rule_name, state):
+    """Feature: cfn-provisioner-tests-core, Property 12: EventBridge Rule Round-Trip
+    For any valid rule name, state, and event pattern, provisioning an EventBridge rule
+    and reading back should produce matching Name, Arn, State, and EventPattern.
+    Validates: Requirements 12.1
+    """
+    _reset_all()
+
+    event_pattern = {"source": ["aws.ec2"]}
+    props = {"Name": rule_name, "State": state, "EventPattern": event_pattern}
+    physical_id, attrs = _provision_resource("AWS::Events::Rule", logical_id, props, stack_name)
+
+    try:
+        key = f"{rule_name}|default"
+        stored = _eb._rules.get(key)
+        assert stored is not None, f"Rule {rule_name!r} not found in store"
+        assert stored["Name"] == rule_name, f"Name mismatch: {stored['Name']} != {rule_name}"
+        assert stored["Arn"] == attrs["Arn"], f"Arn mismatch: {stored['Arn']} != {attrs['Arn']}"
+        assert stored["State"] == state, f"State mismatch: {stored['State']} != {state}"
+        assert stored["EventPattern"] == json.dumps(event_pattern), (
+            f"EventPattern mismatch: {stored['EventPattern']} != {json.dumps(event_pattern)}"
+        )
+    finally:
+        _delete_resource("AWS::Events::Rule", physical_id, props)
+
+
+# ---------------------------------------------------------------------------
+# Property 13: Kinesis Stream Round-Trip
+# ---------------------------------------------------------------------------
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+    stream_name=SAFE_NAME,
+    shard_count=st.integers(min_value=1, max_value=10),
+)
+def test_kinesis_stream_round_trip(stack_name, logical_id, stream_name, shard_count):
+    """Feature: cfn-provisioner-tests-core, Property 13: Kinesis Stream Round-Trip
+    For any valid stream name and shard count, provisioning a Kinesis stream
+    and reading back should produce matching StreamName, StreamARN, and shard count.
+    Validates: Requirements 14.1
+    """
+    _reset_all()
+
+    props = {"Name": stream_name, "ShardCount": shard_count}
+    physical_id, attrs = _provision_resource("AWS::Kinesis::Stream", logical_id, props, stack_name)
+
+    try:
+        stored = _kinesis._streams.get(stream_name)
+        assert stored is not None, f"Stream {stream_name!r} not found in store"
+        assert stored["StreamName"] == stream_name, f"StreamName mismatch: {stored['StreamName']} != {stream_name}"
+        assert stored["StreamARN"] == attrs["Arn"], f"StreamARN mismatch: {stored['StreamARN']} != {attrs['Arn']}"
+        assert len(stored["shards"]) == shard_count, (
+            f"Shard count mismatch: {len(stored['shards'])} != {shard_count}"
+        )
+    finally:
+        _delete_resource("AWS::Kinesis::Stream", physical_id, props)
+
+
+# ---------------------------------------------------------------------------
+# Property 14: ACM Certificate Round-Trip
+# ---------------------------------------------------------------------------
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+    domain=st.from_regex(r"[a-z][a-z0-9]{2,10}\.example\.com", fullmatch=True),
+)
+def test_acm_certificate_round_trip(stack_name, logical_id, domain):
+    """Feature: cfn-provisioner-tests-core, Property 14: ACM Certificate Round-Trip
+    For any valid domain name, provisioning an ACM certificate and reading back
+    should produce matching DomainName, CertificateArn, and Status.
+    Validates: Requirements 15.1
+    """
+    _reset_all()
+
+    props = {"DomainName": domain}
+    physical_id, attrs = _provision_resource("AWS::CertificateManager::Certificate", logical_id, props, stack_name)
+
+    try:
+        stored = _acm._certificates.get(physical_id)
+        assert stored is not None, f"Certificate {physical_id!r} not found in store"
+        assert stored["DomainName"] == domain, f"DomainName mismatch: {stored['DomainName']} != {domain}"
+        assert stored["CertificateArn"] == attrs["Arn"], (
+            f"CertificateArn mismatch: {stored['CertificateArn']} != {attrs['Arn']}"
+        )
+        assert stored["Status"] == "ISSUED", f"Status mismatch: {stored['Status']} != 'ISSUED'"
+    finally:
+        _delete_resource("AWS::CertificateManager::Certificate", physical_id, props)
+
+
+# ---------------------------------------------------------------------------
+# Property 15: WAFv2 IPSet Round-Trip
+# ---------------------------------------------------------------------------
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+    name=SAFE_NAME,
+    ip_version=st.sampled_from(["IPV4", "IPV6"]),
+)
+def test_wafv2_ipset_round_trip(stack_name, logical_id, name, ip_version):
+    """Feature: cfn-provisioner-tests-core, Property 15: WAFv2 IPSet Round-Trip
+    For any valid IP set inputs, provisioning a WAFv2 IP set and reading back
+    should produce matching Name, IPAddressVersion, and Addresses.
+    Validates: Requirements 16.1
+    """
+    _reset_all()
+
+    addresses = ["192.168.1.0/24"] if ip_version == "IPV4" else ["2001:db8::/32"]
+    props = {"Name": name, "Scope": "REGIONAL", "IPAddressVersion": ip_version, "Addresses": addresses}
+    physical_id, attrs = _provision_resource("AWS::WAFv2::IPSet", logical_id, props, stack_name)
+
+    try:
+        stored = None
+        for uid, ipset in _waf._ip_sets.items():
+            if ipset["Name"] == name:
+                stored = ipset
+                break
+        assert stored is not None, f"IPSet {name!r} not found in store"
+        assert stored["Name"] == name, f"Name mismatch: {stored['Name']} != {name}"
+        assert stored["IPAddressVersion"] == ip_version, (
+            f"IPAddressVersion mismatch: {stored['IPAddressVersion']} != {ip_version}"
+        )
+        assert stored["Addresses"] == addresses, f"Addresses mismatch: {stored['Addresses']} != {addresses}"
+    finally:
+        _delete_resource("AWS::WAFv2::IPSet", physical_id, props)
+
+
+# ---------------------------------------------------------------------------
+# Property 16: WAFv2 RuleGroup Round-Trip
+# ---------------------------------------------------------------------------
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+    name=SAFE_NAME,
+    capacity=st.integers(min_value=1, max_value=1000),
+)
+def test_wafv2_rulegroup_round_trip(stack_name, logical_id, name, capacity):
+    """Feature: cfn-provisioner-tests-core, Property 16: WAFv2 RuleGroup Round-Trip
+    For any valid rule group inputs, provisioning a WAFv2 rule group and reading back
+    should produce matching Name and Capacity.
+    Validates: Requirements 17.1
+    """
+    _reset_all()
+
+    vis_config = {"SampledRequestsEnabled": True, "CloudWatchMetricsEnabled": True, "MetricName": name}
+    props = {"Name": name, "Scope": "REGIONAL", "Capacity": capacity, "VisibilityConfig": vis_config}
+    physical_id, attrs = _provision_resource("AWS::WAFv2::RuleGroup", logical_id, props, stack_name)
+
+    try:
+        stored = None
+        for uid, rg in _waf._rule_groups.items():
+            if rg["Name"] == name:
+                stored = rg
+                break
+        assert stored is not None, f"RuleGroup {name!r} not found in store"
+        assert stored["Name"] == name, f"Name mismatch: {stored['Name']} != {name}"
+        assert stored["Capacity"] == capacity, f"Capacity mismatch: {stored['Capacity']} != {capacity}"
+    finally:
+        _delete_resource("AWS::WAFv2::RuleGroup", physical_id, props)
+
+
+# ---------------------------------------------------------------------------
+# Property 17: ECR Repository Round-Trip
+# ---------------------------------------------------------------------------
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+    repo_name=SAFE_NAME,
+)
+def test_ecr_repository_round_trip(stack_name, logical_id, repo_name):
+    """Feature: cfn-provisioner-tests-core, Property 17: ECR Repository Round-Trip
+    For any valid repository name, provisioning an ECR repository and reading back
+    should produce matching repositoryName and repositoryArn.
+    Validates: Requirements 18.1
+    """
+    _reset_all()
+
+    props = {"RepositoryName": repo_name}
+    physical_id, attrs = _provision_resource("AWS::ECR::Repository", logical_id, props, stack_name)
+
+    try:
+        stored = _ecr._repositories.get(repo_name)
+        assert stored is not None, f"ECR repo {repo_name!r} not found in store"
+        assert stored["repositoryName"] == repo_name, (
+            f"repositoryName mismatch: {stored['repositoryName']} != {repo_name}"
+        )
+        assert stored["repositoryArn"] == attrs["Arn"], (
+            f"repositoryArn mismatch: {stored['repositoryArn']} != {attrs['Arn']}"
+        )
+    finally:
+        _delete_resource("AWS::ECR::Repository", physical_id, props)
+
+
+# ---------------------------------------------------------------------------
+# Property 18: KMS Key Round-Trip
+# ---------------------------------------------------------------------------
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+)
+def test_kms_key_round_trip(stack_name, logical_id):
+    """Feature: cfn-provisioner-tests-core, Property 18: KMS Key Round-Trip
+    For any valid KMS key inputs, provisioning a KMS key and reading back
+    should produce matching KeyId and Arn.
+    Validates: Requirements 19.1
+    """
+    _reset_all()
+
+    props = {"Description": "test key"}
+    physical_id, attrs = _provision_resource("AWS::KMS::Key", logical_id, props, stack_name)
+
+    try:
+        stored = _kms._keys.get(physical_id)
+        assert stored is not None, f"KMS key {physical_id!r} not found in store"
+        assert stored["KeyId"] == physical_id, f"KeyId mismatch: {stored['KeyId']} != {physical_id}"
+        assert stored["Arn"] == attrs["Arn"], f"Arn mismatch: {stored['Arn']} != {attrs['Arn']}"
+    finally:
+        _delete_resource("AWS::KMS::Key", physical_id, props)
+
+
+# ---------------------------------------------------------------------------
+# Property 19: KMS Alias Round-Trip
+# ---------------------------------------------------------------------------
+
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    stack_name=STACK_NAME,
+    logical_id=LOGICAL_ID,
+    alias_suffix=SAFE_NAME,
+)
+def test_kms_alias_round_trip(stack_name, logical_id, alias_suffix):
+    """Feature: cfn-provisioner-tests-core, Property 19: KMS Alias Round-Trip
+    For any valid alias name and target key ID, provisioning a KMS alias and reading back
+    should produce an entry mapping the alias name to the correct target key ID.
+    Validates: Requirements 20.1
+    """
+    _reset_all()
+
+    # Pre-create a parent KMS key
+    key_props = {"Description": "parent key for alias test"}
+    key_pid, key_attrs = _provision_resource("AWS::KMS::Key", "ParentKey", key_props, stack_name)
+
+    try:
+        alias_name = f"alias/{alias_suffix}"
+        props = {"AliasName": alias_name, "TargetKeyId": key_pid}
+        physical_id, attrs = _provision_resource("AWS::KMS::Alias", logical_id, props, stack_name)
+
+        try:
+            stored_target = _kms._aliases.get(alias_name)
+            assert stored_target is not None, f"KMS alias {alias_name!r} not found in store"
+            assert stored_target == key_pid, (
+                f"Target key mismatch: {stored_target} != {key_pid}"
+            )
+        finally:
+            _delete_resource("AWS::KMS::Alias", physical_id, props)
+    finally:
+        _delete_resource("AWS::KMS::Key", key_pid, key_props)
